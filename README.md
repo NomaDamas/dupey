@@ -82,6 +82,14 @@ dupey scan ./photos --image-threshold 0.85
 count. `fingerprint` and `compare` refuse such a file instead of fetching it.
 Make a file available offline and it is scanned normally.
 
+On macOS, `scan` also does not walk into a folder whose listing is not on this
+device yet (a `dataless` folder, common on Google Drive for desktop). Listing
+it would make the provider fetch the listing, which can take minutes on a large
+drive. Such a folder is listed under `skipped[]` with
+`reason: "cloud_placeholder_folder"`; every file inside it is a placeholder, so
+no file the scan would read is lost. Open the folder in Finder and the next scan
+walks it.
+
 `scan` skips common vendor, VCS, and build folders such as `node_modules`,
 `.git`, `target`, `dist`, and `build`.
 
