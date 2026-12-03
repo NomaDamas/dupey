@@ -10,6 +10,12 @@
 //! provider download it, which can transfer gigabytes during a scan or fail
 //! with `EDEADLK` ("Resource deadlock avoided") when the provider is busy.
 //! They are skipped and reported, never read.
+//!
+//! A cloud placeholder folder is a macOS folder whose listing is not on this
+//! device yet (`SF_DATALESS` on a directory). Listing it makes the File
+//! Provider fetch that listing from the service, which on a large Google Drive
+//! takes minutes. Every file inside such a folder is itself a placeholder, so
+//! skipping the folder loses nothing the scan would have read.
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -148,6 +154,30 @@ pub fn is_cloud_placeholder(path: &Path, metadata: &std::fs::Metadata) -> bool {
     }
 }
 
+/// Whether `entry` is a folder whose listing is not on this device: walking
+/// into it would make the cloud provider fetch the listing. macOS only. The
+/// Windows Cloud Files folder attribute (`RECALL_ON_OPEN`) is also set on a
+/// partly fetched folder that can hold local files, so it is not used here.
+/// The walk root (depth 0) is never a placeholder folder.
+pub fn is_cloud_placeholder_dir(entry: &walkdir::DirEntry) -> bool {
+    if entry.depth() == 0 || !entry.file_type().is_dir() {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        // `entry.metadata()` is an lstat of the folder itself; it does not
+        // list the folder, so it never triggers a fetch.
+        entry
+            .metadata()
+            .is_ok_and(|m| macos_flags_are_placeholder(m.st_flags()))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// Skip this directory entry (and therefore do not walk its children).
 /// Files are never skipped here; `Format::from_path` still decides extract.
 pub fn should_skip_dir(
@@ -235,6 +265,22 @@ mod tests {
             &dir,
             &std::fs::metadata(&dir).unwrap()
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ordinary_local_folders_are_not_placeholder_folders() {
+        let dir = std::env::temp_dir().join(format!("dupey-skip-dir-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("child")).unwrap();
+        std::fs::write(dir.join("a.txt"), b"x").unwrap();
+        for entry in walkdir::WalkDir::new(&dir) {
+            let entry = entry.unwrap();
+            assert!(
+                !is_cloud_placeholder_dir(&entry),
+                "{}",
+                entry.path().display()
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

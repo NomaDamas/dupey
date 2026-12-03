@@ -269,6 +269,8 @@ struct SkippedEntry {
     path: String,
     /// `cloud_placeholder`: the bytes live on a cloud service, and reading
     /// the file would download them.
+    /// `cloud_placeholder_folder`: the folder's listing is not on this device
+    /// (macOS), and listing it would fetch it. Its files are not counted.
     reason: &'static str,
 }
 
@@ -307,8 +309,9 @@ struct ScanOut<'a> {
     files: Vec<FileEntry<'a>>,
     families: Vec<FamilyOut>,
     errors: Vec<ErrorEntry>,
-    /// Files found but deliberately not read (cloud placeholders). Not
-    /// errors: nothing went wrong, and nothing was downloaded.
+    /// Files and folders found but deliberately not read (cloud
+    /// placeholders). Not errors: nothing went wrong, and nothing was
+    /// downloaded.
     skipped: Vec<SkippedEntry>,
 }
 
@@ -522,9 +525,23 @@ fn scan(
     let skip = skip::skip_set(extra_exclude);
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut skipped: Vec<SkippedEntry> = Vec::new();
+    let mut skipped_dirs: Vec<SkippedEntry> = Vec::new();
     let mut walk_errors: Vec<ErrorEntry> = Vec::new();
     for entry in walkdir::WalkDir::new(dir).into_iter().filter_entry(|e| {
-        !skip::should_skip_dir(e.file_name(), e.file_type().is_dir(), e.depth(), &skip)
+        if skip::should_skip_dir(e.file_name(), e.file_type().is_dir(), e.depth(), &skip) {
+            return false;
+        }
+        // Listing a folder whose listing is still in the cloud makes the
+        // provider fetch it, which can take minutes. Its files would all be
+        // skipped as placeholders anyway.
+        if skip::is_cloud_placeholder_dir(e) {
+            skipped_dirs.push(SkippedEntry {
+                path: e.path().display().to_string(),
+                reason: "cloud_placeholder_folder",
+            });
+            return false;
+        }
+        true
     }) {
         let entry = match entry {
             Ok(entry) => entry,
@@ -560,6 +577,7 @@ fn scan(
         }
     }
     paths.sort();
+    skipped.extend(skipped_dirs);
     skipped.sort_by(|a, b| a.path.cmp(&b.path));
     walk_errors.sort_by(|a, b| a.path.cmp(&b.path));
     errors.extend(walk_errors);
@@ -739,11 +757,17 @@ fn scan(
         for e in &out.errors {
             println!("error\t{}\t{}", e.path, e.error);
         }
-        if !out.skipped.is_empty() {
-            println!(
-                "skipped {} cloud placeholder file(s) (not downloaded)",
-                out.skipped.len()
-            );
+        let skipped_folders = out
+            .skipped
+            .iter()
+            .filter(|s| s.reason == "cloud_placeholder_folder")
+            .count();
+        let skipped_files = out.skipped.len() - skipped_folders;
+        if skipped_files > 0 {
+            println!("skipped {skipped_files} cloud placeholder file(s) (not downloaded)");
+        }
+        if skipped_folders > 0 {
+            println!("skipped {skipped_folders} cloud placeholder folder(s) (listing not fetched)");
         }
         for f in &out.families {
             println!(
