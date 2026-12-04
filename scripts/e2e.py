@@ -51,11 +51,24 @@ run(
 
 (CORPUS / "node_modules" / "pkg").mkdir(parents=True)
 (CORPUS / ".git").mkdir()
+(CORPUS / ".jikji" / "doc_text").mkdir(parents=True)
 (CORPUS / "node_modules" / "pkg" / "LICENSE.md").write_text(
     "MIT License dummy from vendor\n", encoding="utf-8"
 )
 (CORPUS / ".git" / "README.md").write_text(
     "should not be scanned\n", encoding="utf-8"
+)
+(CORPUS / ".jikji" / "doc_text" / "sha256_dummy.txt").write_text(
+    "should not be scanned\n", encoding="utf-8"
+)
+(CORPUS / ".jikji" / "agent_map.md").write_text(
+    "# Agent Map\n", encoding="utf-8"
+)
+(CORPUS / ".jikji_agent_map.md").write_text(
+    "# Agent Map\n", encoding="utf-8"
+)
+(CORPUS / "000_JIKJI_AGENT_MAP.md").write_text(
+    "# Legacy Agent Map\n", encoding="utf-8"
 )
 
 avif_fixtures = ROOT / "crates" / "dupey-core" / "tests" / "fixtures" / "avif"
@@ -237,6 +250,9 @@ all_parts = [
 ]
 check("skips node_modules", all("node_modules" not in parts for parts in all_parts))
 check("skips .git", all(".git" not in parts for parts in all_parts))
+check("skips .jikji", all(".jikji" not in parts for parts in all_parts))
+check("skips .jikji_agent_map.md", ".jikji_agent_map.md" not in files)
+check("skips 000_JIKJI_AGENT_MAP.md", "000_JIKJI_AGENT_MAP.md" not in files)
 
 if failures:
     print(f"\n{len(failures)} check(s) failed", file=sys.stderr)

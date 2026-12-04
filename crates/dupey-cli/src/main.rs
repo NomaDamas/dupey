@@ -63,7 +63,7 @@ enum Command {
         #[arg(long)]
         images_only: bool,
         /// Extra directory names to skip (folder name, not a path). Repeatable.
-        /// Merged with builtins: node_modules, .git, target, dist, build, ...
+        /// Merged with builtins: node_modules, .git, .jikji, target, dist, build, ...
         #[arg(long = "exclude-dir", value_name = "NAME", action = clap::ArgAction::Append)]
         exclude_dir: Vec<String>,
     },
@@ -559,6 +559,7 @@ fn scan(
             }
         };
         if entry.file_type().is_file()
+            && !skip::should_skip_file(entry.file_name())
             && Format::from_path(entry.path()).is_some_and(|f| !images_only || f.is_image())
         {
             // `entry.metadata()` is the directory entry's own lstat: it never

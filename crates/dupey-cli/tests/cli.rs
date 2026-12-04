@@ -665,6 +665,51 @@ fn scan_skips_default_vendor_dirs() {
 }
 
 #[test]
+fn scan_skips_jikji_index_and_root_maps() {
+    let dir = fixture_dir(
+        "skip-jikji",
+        &[
+            ("제안서.txt", PROPOSAL),
+            ("jikji_notes/메모.md", "직지 관련 회의 메모\n"),
+            (".jikji/doc_text/sha256_deadbeef.txt", PROPOSAL),
+            (".jikji/agent_map.md", "# Agent Map\n"),
+            (".jikji/wiki/index.md", "# Agent Map\n"),
+            (".jikji_agent_map.md", "# Agent Map\n"),
+            ("000_JIKJI_AGENT_MAP.md", "# Agent Map\n"),
+            ("sub/.jikji/doc_text/sha256_cafe.txt", PROPOSAL),
+            ("sub/.jikji_agent_map.md", "# Sub Agent Map\n"),
+        ],
+    );
+    let v = scan_json(&dir);
+    let paths = scanned_paths(&v);
+    assert!(paths.iter().any(|p| p.ends_with("제안서.txt")), "{paths:?}");
+    assert!(
+        paths
+            .iter()
+            .any(|p| p.ends_with("jikji_notes/메모.md") || p.ends_with("jikji_notes\\메모.md")),
+        "normal folders with jikji in their name must still be scanned: {paths:?}"
+    );
+    assert!(
+        paths
+            .iter()
+            .all(|p| !p.contains("/.jikji/") && !p.contains("\\.jikji\\")),
+        "files inside .jikji must be skipped: {paths:?}"
+    );
+    assert!(
+        paths
+            .iter()
+            .all(|p| !p.ends_with(".jikji_agent_map.md") && !p.ends_with("000_JIKJI_AGENT_MAP.md")),
+        "jikji root agent maps must be skipped: {paths:?}"
+    );
+    assert_eq!(
+        v["families"].as_array().unwrap().len(),
+        0,
+        "jikji extracted text must not form families with user documents: {v}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn scan_exclude_dir_adds_names() {
     let dir = fixture_dir(
         "skip-extra",
