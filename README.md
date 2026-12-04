@@ -90,8 +90,10 @@ drive. Such a folder is listed under `skipped[]` with
 no file the scan would read is lost. Open the folder in Finder and the next scan
 walks it.
 
-`scan` skips common vendor, VCS, and build folders such as `node_modules`,
-`.git`, `target`, `dist`, and `build`.
+`scan` skips common vendor, VCS, build, and local index folders such as
+`node_modules`, `.git`, `.jikji`, `target`, `dist`, and `build`, as well as
+Jikji's generated root agent-map files (`.jikji_agent_map.md`,
+`000_JIKJI_AGENT_MAP.md`).
 
 ## What dupey detects
 

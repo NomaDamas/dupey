@@ -1,5 +1,5 @@
-//! What `scan` does not read: vendor directories by name, and cloud
-//! placeholders by filesystem flag.
+//! What `scan` does not read: vendor / index directories and generated
+//! index-map files by name, and cloud placeholders by filesystem flag.
 //!
 //! Directory matching is on a single folder name (case-insensitive), never a
 //! path substring. The walk root itself is never skipped, so `dupey scan
@@ -21,12 +21,13 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::Path;
 
-/// Built-in vendor / VCS / tooling directories. Extra names come from
-/// `--exclude-dir` and are merged into the same set.
+/// Built-in vendor / VCS / tooling / local-index directories. Extra names come
+/// from `--exclude-dir` and are merged into the same set.
 pub const DEFAULT_SKIP_DIR_NAMES: &[&str] = &[
     ".git",
     ".svn",
     ".hg",
+    ".jikji",
     ".venv",
     "venv",
     "node_modules",
@@ -47,6 +48,10 @@ pub const DEFAULT_SKIP_DIR_NAMES: &[&str] = &[
     ".gradle",
     "Pods",
 ];
+
+/// Built-in generated index files that sit beside user documents (matched
+/// case-insensitively on the file name).
+pub const DEFAULT_SKIP_FILE_NAMES: &[&str] = &[".jikji_agent_map.md", "000_jikji_agent_map.md"];
 
 pub fn skip_set(extra: &[String]) -> HashSet<String> {
     let mut set: HashSet<String> = DEFAULT_SKIP_DIR_NAMES
@@ -179,7 +184,8 @@ pub fn is_cloud_placeholder_dir(entry: &walkdir::DirEntry) -> bool {
 }
 
 /// Skip this directory entry (and therefore do not walk its children).
-/// Files are never skipped here; `Format::from_path` still decides extract.
+/// Files are never skipped here; [`should_skip_file`] and `Format::from_path`
+/// decide which files are extracted.
 pub fn should_skip_dir(
     file_name: &OsStr,
     is_dir: bool,
@@ -190,6 +196,13 @@ pub fn should_skip_dir(
         return false;
     }
     skip.contains(&file_name.to_string_lossy().to_lowercase())
+}
+
+/// Skip generated tool/index files that live next to user documents (such as
+/// Jikji's root agent map). Matched case-insensitively on the file name.
+pub fn should_skip_file(file_name: &OsStr) -> bool {
+    let lower = file_name.to_string_lossy().to_lowercase();
+    DEFAULT_SKIP_FILE_NAMES.contains(&lower.as_str())
 }
 
 #[cfg(test)]
@@ -210,9 +223,22 @@ mod tests {
         assert!(skip("node_modules", true, 1, &[]));
         assert!(skip("Node_Modules", true, 2, &[]));
         assert!(skip(".git", true, 1, &[]));
+        assert!(skip(".jikji", true, 1, &[]));
+        assert!(skip(".JIKJI", true, 2, &[]));
         assert!(skip("target", true, 1, &[]));
         assert!(!skip("docs", true, 1, &[]));
         assert!(!skip("my_build_notes", true, 1, &[]));
+        assert!(!skip("jikji_notes", true, 1, &[]));
+    }
+
+    #[test]
+    fn defaults_skip_jikji_root_map_files() {
+        assert!(should_skip_file(&OsString::from(".jikji_agent_map.md")));
+        assert!(should_skip_file(&OsString::from(".JIKJI_AGENT_MAP.MD")));
+        assert!(should_skip_file(&OsString::from("000_JIKJI_AGENT_MAP.md")));
+        assert!(should_skip_file(&OsString::from("000_jikji_agent_map.md")));
+        assert!(!should_skip_file(&OsString::from("agent_map.md")));
+        assert!(!should_skip_file(&OsString::from("notes.md")));
     }
 
     #[test]
