@@ -235,7 +235,7 @@ candidate with reasons and confidence, never a claim of absolute truth.
       "path": "documents/proposal.docx",
       "format": "docx",
       "content_hash": "...",
-      "fuzzy": ["..."],
+      // "fuzzy" (128-wide MinHash) is omitted by default; pass --include-fuzzy to emit it
       "signals": {
         "chars": 1842,
         "modified": "2026-08-20T09:30:00Z",

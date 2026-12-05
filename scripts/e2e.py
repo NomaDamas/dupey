@@ -216,7 +216,8 @@ check(
     files["사진.png"]["content_hash"] == files["사진_복사본.bmp"]["content_hash"],
 )
 check("image has perceptual hash", len(files["사진.png"]["image_hash"] or "") == 32)
-check("image has no MinHash", files["사진.png"]["fuzzy"] is None)
+check("default scan omits fuzzy MinHash", "fuzzy" not in files["제안서_최종.docx"])
+check("image has no MinHash", "fuzzy" not in files["사진.png"])
 check("unrelated picture in no family", family_of("풍경.png") is None)
 check(
     "flat black and white never merge",
@@ -237,7 +238,7 @@ check("heic is never scanned", "ignored.heic" not in files)
 
 scan_pdf = files.get("scan.pdf")
 if scan_pdf:
-    check("scanned pdf has no fuzzy", scan_pdf["fuzzy"] is None)
+    check("scanned pdf has no fuzzy", "fuzzy" not in scan_pdf)
 else:
     check(
         "scanned pdf surfaces as error",

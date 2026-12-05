@@ -66,6 +66,10 @@ enum Command {
         /// Merged with builtins: node_modules, .git, .jikji, target, dist, build, ...
         #[arg(long = "exclude-dir", value_name = "NAME", action = clap::ArgAction::Append)]
         exclude_dir: Vec<String>,
+        /// Include each document's 128-wide MinHash signature (`fuzzy`) in `--json`
+        /// output. Omitted by default to keep large scans compact.
+        #[arg(long)]
+        include_fuzzy: bool,
     },
 }
 
@@ -82,6 +86,7 @@ fn main() -> Result<()> {
             image_threshold,
             images_only,
             exclude_dir,
+            include_fuzzy,
         } => scan(
             &dir,
             json,
@@ -93,6 +98,7 @@ fn main() -> Result<()> {
             image_threshold,
             images_only,
             &exclude_dir,
+            include_fuzzy,
         ),
     }
 }
@@ -234,8 +240,9 @@ struct FileEntry<'a> {
     path: String,
     format: Format,
     content_hash: String,
-    /// MinHash signature (128-wide), null for empty/scanned content.
+    /// MinHash signature (128-wide), only emitted when `--include-fuzzy` is set.
     /// Borrowed from the clustered document instead of kept twice.
+    #[serde(skip_serializing_if = "Option::is_none")]
     fuzzy: Option<&'a [u64]>,
     /// 128-bit perceptual hash (32 hex digits) of an image with detail.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -510,6 +517,7 @@ fn scan(
     image_threshold: f64,
     images_only: bool,
     extra_exclude: &[String],
+    include_fuzzy: bool,
 ) -> Result<()> {
     anyhow::ensure!(dir.exists(), "scan path does not exist: {}", dir.display());
 
@@ -729,7 +737,9 @@ fn scan(
         .into_iter()
         .map(|(row, doc_index)| {
             let mut row: FileEntry<'_> = row;
-            row.fuzzy = doc_index.map(|i| docs[i].sig.values.as_slice());
+            if include_fuzzy {
+                row.fuzzy = doc_index.map(|i| docs[i].sig.values.as_slice());
+            }
             row
         })
         .collect();
@@ -747,10 +757,10 @@ fn scan(
     };
 
     if json {
-        // Stream straight to stdout: the pretty document can run to
-        // hundreds of megabytes and never needs to exist as one string.
+        // Stream compact JSON straight to stdout so large folder scans stay
+        // small and never need to exist as one buffered string.
         let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
-        serde_json::to_writer_pretty(&mut stdout, &out)?;
+        serde_json::to_writer(&mut stdout, &out)?;
         writeln!(stdout)?;
         stdout.flush()?;
     } else {

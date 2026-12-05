@@ -382,9 +382,13 @@ fn scan_json_contract_shape() {
     assert!(v["files"].is_array());
     assert!(v["families"].is_array());
     let file = &v["files"][0];
-    for key in ["path", "format", "content_hash", "fuzzy", "signals"] {
+    for key in ["path", "format", "content_hash", "signals"] {
         assert!(file.get(key).is_some(), "file missing {key}");
     }
+    assert!(
+        file.get("fuzzy").is_none(),
+        "fuzzy MinHash must be omitted by default: {file}"
+    );
     let family = &v["families"][0];
     for key in ["id", "files", "relation", "pick"] {
         assert!(family.get(key).is_some(), "family missing {key}");
@@ -393,6 +397,56 @@ fn scan_json_contract_shape() {
     assert!(pick["ranked"].is_array());
     assert!(pick["confidence"].is_number());
     assert!(pick["ranked"][0]["reasons"].is_array());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scan_json_omits_fuzzy_by_default_and_includes_it_with_flag() {
+    let edited = PROPOSAL.replace("3,200만 원", "3,500만 원");
+    let dir = fixture_dir(
+        "omit-fuzzy",
+        &[
+            ("제안서.txt", PROPOSAL),
+            ("제안서_최종.md", &edited),
+            ("빈문서.txt", "   \n"),
+        ],
+    );
+
+    let raw_out = dupey()
+        .args(["scan", dir.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(raw_out.status.success());
+    let raw_str = String::from_utf8(raw_out.stdout).unwrap();
+    assert_eq!(
+        raw_str.lines().count(),
+        1,
+        "default scan --json should emit compact JSON"
+    );
+    let default_v: serde_json::Value = serde_json::from_str(&raw_str).unwrap();
+    assert_eq!(default_v["families"].as_array().unwrap().len(), 1);
+    for file in default_v["files"].as_array().unwrap() {
+        assert!(
+            file.get("fuzzy").is_none(),
+            "default scan --json must omit fuzzy: {file}"
+        );
+    }
+
+    let with_fuzzy = scan_json_with(&dir, &["--include-fuzzy"]);
+    assert_eq!(with_fuzzy["families"].as_array().unwrap().len(), 1);
+    for file in with_fuzzy["files"].as_array().unwrap() {
+        let path = file["path"].as_str().unwrap();
+        if path.ends_with("빈문서.txt") {
+            assert!(
+                file.get("fuzzy").is_none(),
+                "empty doc has no fuzzy: {file}"
+            );
+        } else {
+            let fuzzy = file["fuzzy"].as_array().expect("text doc has fuzzy array");
+            assert_eq!(fuzzy.len(), 128);
+        }
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
