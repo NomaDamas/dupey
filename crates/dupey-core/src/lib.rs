@@ -1,8 +1,3 @@
-//! dupey-core: office document families, not a generic file cleaner.
-//!
-//! Pipeline: `extract` → `exact_hash` + `near_sig` → family → ranked latest
-//! candidate. Semantic embeddings are out of scope.
-
 pub mod error;
 pub mod exact;
 pub mod extract;

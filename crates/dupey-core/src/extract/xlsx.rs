@@ -1,7 +1,3 @@
-//! xlsx extraction: cell values row-major, tab between cells, newline
-//! per row. Shared strings are resolved; styles, calcChain, and other
-//! volatile parts are ignored. Provenance from docProps/core.xml.
-
 use std::path::Path;
 
 use quick_xml::events::Event;
@@ -20,8 +16,6 @@ pub(crate) fn extract_xlsx(path: &Path) -> Result<CanonicalText> {
     let shared = read_zip_entry(path, &mut zip, "xl/sharedStrings.xml")
         .map(|s| shared_strings(&s))
         .unwrap_or_default();
-    // Style index -> is-date, so serial date cells become ISO dates
-    // instead of locale-dependent numbers.
     let date_styles: std::collections::HashSet<usize> =
         read_zip_entry(path, &mut zip, "xl/styles.xml")
             .map(|s| date_style_indices(&s))
@@ -57,7 +51,6 @@ fn extract_err(path: &Path, e: impl std::fmt::Display) -> Error {
     }
 }
 
-/// Shared string table: si text in order.
 fn shared_strings(xml: &str) -> Vec<String> {
     let mut reader = Reader::from_str(xml);
     let mut out = Vec::new();
@@ -102,7 +95,6 @@ fn shared_strings(xml: &str) -> Vec<String> {
     out
 }
 
-/// cellXfs style indices whose numFmtId is a builtin date format.
 fn date_style_indices(xml: &str) -> std::collections::HashSet<usize> {
     const DATE_FMTS: &[u32] = &[
         14, 15, 16, 17, 18, 19, 20, 21, 22, 27, 30, 36, 45, 46, 47, 50, 57,
@@ -156,8 +148,6 @@ fn date_style_indices(xml: &str) -> std::collections::HashSet<usize> {
     out
 }
 
-/// Excel 1900-system serial -> civil date (the 1900 leap-year bug is
-/// reproduced: serials >= 60 are offset by one).
 fn serial_to_date(serial: f64) -> Option<String> {
     if !(0.0..=2_958_465.0).contains(&serial) {
         return None;
@@ -177,8 +167,6 @@ fn serial_to_date(serial: f64) -> Option<String> {
     }
 }
 
-/// Cells row-major: value of each c (shared-string resolved; date-styled
-/// serials become ISO dates), tab-joined, newline per row.
 fn sheet_text(
     xml: &str,
     shared: &[String],
@@ -324,8 +312,6 @@ mod tests {
     use crate::extract::Format;
     use std::io::Write;
 
-    /// Minimal xlsx with a styles.xml mapping style 1 to date numFmt 14
-    /// and a numeric date cell (serial) styled with it.
     fn make_xlsx_with_dates(
         strings: &[&str],
         serial_cells: &[(usize, f64)],
@@ -388,7 +374,6 @@ mod tests {
 
     #[test]
     fn date_cells_become_iso_dates() {
-        // 46235 = 2026-08-01 in the 1900 date system.
         let bytes = make_xlsx_with_dates(&["마감"], &[(0, 46235.0)], "2026-08-01T09:00:00Z");
         let path = write_tmp("dupey-xlsx-date.xlsx", &bytes);
         let got = extract_xlsx(&path).unwrap();
@@ -406,7 +391,6 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// Minimal xlsx: shared strings + one sheet with rows of cells.
     fn make_xlsx(strings: &[&str], rows: &[&[usize]], modified: &str) -> Vec<u8> {
         let sst_items: String = strings
             .iter()
@@ -458,7 +442,7 @@ mod tests {
             zip.start_file("docProps/core.xml", opts).unwrap();
             zip.write_all(core.as_bytes()).unwrap();
             zip.start_file("xl/calcChain.xml", opts).unwrap();
-            zip.write_all(b"<calcChain/>").unwrap(); // volatile; must be ignored
+            zip.write_all(b"<calcChain/>").unwrap();
             zip.finish().unwrap();
         }
         buf.into_inner()

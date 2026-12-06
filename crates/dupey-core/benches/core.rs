@@ -1,5 +1,3 @@
-//! Criterion benchmarks for the dupey-core pipeline stages.
-
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -99,8 +97,6 @@ fn bench_cluster(c: &mut Criterion) {
         ],
     ];
     for n in [100, 500] {
-        // Near-dup pairs (edits) on per-pool vocabulary, rest unrelated:
-        // realistic team folder.
         let docs: Vec<ScannedDoc> = (0..n)
             .map(|i| {
                 let pool = POOLS[i % POOLS.len()];
@@ -127,8 +123,6 @@ fn bench_cluster(c: &mut Criterion) {
     g.finish();
 }
 
-/// Seeded hashes: every tenth image is a 4-bit variant of an earlier one, the
-/// rest are unrelated, like a photo library with some re-exports.
 fn image_corpus(n: usize) -> Vec<ScannedImage> {
     let mut state = 0x2545_F491_4F6C_DD1Du64;
     let mut next = move || {
@@ -162,7 +156,6 @@ fn image_corpus(n: usize) -> Vec<ScannedImage> {
 }
 
 fn bench_images(c: &mut Criterion) {
-    // A 12 MP gradient-and-noise JPEG: decode + one hashing pass.
     let img = image::RgbImage::from_fn(4000, 3000, |x, y| {
         let n = (x.wrapping_mul(2654435761) ^ y.wrapping_mul(40503)) >> 24;
         image::Rgb([(x / 16) as u8, (y / 12) as u8, (n & 0x3f) as u8])
@@ -184,7 +177,6 @@ fn bench_images(c: &mut Criterion) {
             b.iter(|| cluster_images(images, DEFAULT_IMAGE_THRESHOLD))
         });
     }
-    // All-pairs popcount, for scale: what multi-index hashing replaces.
     let images = image_corpus(10_000);
     let hashes: Vec<u128> = images.iter().map(|i| i.hash.unwrap().0).collect();
     g.bench_function(BenchmarkId::new("all_pairs", 10_000), |b| {

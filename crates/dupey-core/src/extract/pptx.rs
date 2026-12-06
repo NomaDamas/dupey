@@ -1,7 +1,3 @@
-//! pptx extraction: ppt/slides/slideN.xml text runs (a:t), in slide
-//! order. Speaker notes (ppt/notesSlides) are not body text. Internal
-//! provenance from docProps/core.xml, same as docx.
-
 use std::path::Path;
 
 use quick_xml::events::Event;
@@ -54,7 +50,6 @@ fn extract_err(path: &Path, e: impl std::fmt::Display) -> Error {
     }
 }
 
-/// a:t runs concatenated, one line per a:p.
 fn slide_text(xml: &str) -> String {
     let mut reader = Reader::from_str(xml);
     let mut out = String::new();
@@ -130,7 +125,6 @@ pub(crate) mod tests {
     use crate::extract::Format;
     use std::io::Write;
 
-    /// Minimal pptx: N slides with the given texts (one shape each).
     pub(crate) fn make_pptx(slides: &[&str], modified: &str) -> Vec<u8> {
         let mut buf = std::io::Cursor::new(Vec::new());
         {

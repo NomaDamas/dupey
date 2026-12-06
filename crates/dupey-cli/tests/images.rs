@@ -1,5 +1,3 @@
-//! `dupey` binary against real image files: scan, fingerprint and compare.
-
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -20,7 +18,6 @@ fn fresh_dir(name: &str) -> PathBuf {
     dir
 }
 
-/// Seeded structured picture; different seeds are unrelated scenes.
 fn scene(seed: u64, w: u32, h: u32) -> RgbImage {
     let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     let mut next = move || {
@@ -132,7 +129,6 @@ fn file<'a>(v: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
         .unwrap_or_else(|| panic!("{name} not in scan output"))
 }
 
-/// A photo, its lossless re-save, a downscaled JPEG, and strangers.
 fn photo_dir(name: &str) -> PathBuf {
     let dir = fresh_dir(name);
     let photo = scene(1, 480, 360);
@@ -381,7 +377,6 @@ fn compare_refuses_to_mix_an_image_with_a_document() {
 
 #[test]
 fn many_images_scan_into_the_expected_families() {
-    // 40 scenes, each saved twice (png + bmp): 40 exact families, none merged.
     let dir = fresh_dir("many");
     for seed in 0..40u64 {
         let img = scene(1000 + seed, 128, 96);
@@ -398,9 +393,6 @@ fn many_images_scan_into_the_expected_families() {
 }
 
 fn avif_fixture(name: &str) -> PathBuf {
-    // `DUPEY_AVIF_FIXTURES` lets a test binary built on one machine run on
-    // another (the cross-compiled Windows run), where the baked-in manifest
-    // path does not exist.
     let base = std::env::var_os("DUPEY_AVIF_FIXTURES")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -483,14 +475,12 @@ fn compare_and_fingerprint_work_on_avif() {
 #[test]
 fn unsupported_avif_and_heic_are_handled_without_stopping_the_scan() {
     let dir = avif_dir("avif-errors");
-    // Lossless identity-matrix AVIF: refused, reported.
     std::fs::copy(
         avif_fixture("scene_lossless.avif"),
         dir.join("lossless.avif"),
     )
     .unwrap();
     std::fs::write(dir.join("broken.avif"), b"\0\0\0\x18ftypavif\0\0\0\0avif").unwrap();
-    // HEIC is never scanned.
     std::fs::write(dir.join("photo.heic"), b"heic bytes").unwrap();
     let v = scan_json(&dir, &[]);
     let errors: Vec<String> = v["errors"]
@@ -542,8 +532,6 @@ fn images_only_skips_documents_entirely() {
 
 #[test]
 fn scan_json_lists_skipped_cloud_placeholders_separately_from_errors() {
-    // A normal local folder skips nothing; the field is always present so
-    // callers can rely on it.
     let dir = photo_dir("skipped-empty");
     let v = scan_json(&dir, &[]);
     assert_eq!(v["skipped"], serde_json::json!([]), "{v:#}");
@@ -563,10 +551,6 @@ fn fingerprint_and_compare_refuse_nothing_for_local_files() {
     }
 }
 
-/// Real Cloud Files API placeholders, the same kind OneDrive Files On-Demand
-/// creates. `Attributes` cannot be set to these bits from PowerShell or the
-/// .NET enum, so the test registers a sync root and creates placeholders
-/// through `cldapi.dll`, which is what a sync provider does.
 #[cfg(windows)]
 fn create_cloud_placeholders(root: &Path, names: &[&str]) {
     let list = names
@@ -643,7 +627,6 @@ if ($hr -ne 0 -or $processed -ne $entries.Length) {{ throw ('CfCreatePlaceholder
 #[cfg(windows)]
 #[test]
 fn windows_cloud_placeholders_are_skipped_not_read() {
-    // A sync root holds the placeholders; real images live next to it.
     let dir = photo_dir("win-cloud");
     let cloud = dir.join("cloud");
     std::fs::create_dir_all(&cloud).unwrap();
@@ -671,17 +654,14 @@ fn windows_cloud_placeholders_are_skipped_not_read() {
     assert_eq!(skipped.len(), 2, "{skipped:?} {v:#}");
     assert!(skipped.contains(&"online_only.png".to_string()));
     assert!(skipped.contains(&"online_only2.jpg".to_string()));
-    // Nothing was opened, so nothing failed to decode.
     assert!(v["errors"].as_array().unwrap().is_empty(), "{v:#}");
     assert!(!scanned_paths_of(&v)
         .iter()
         .any(|p| p.contains("online_only")));
-    // Local files, even inside the sync root, still scan and cluster.
     assert!(scanned_paths_of(&v)
         .iter()
         .any(|p| p.ends_with("local_in_sync_root.png")));
     assert_eq!(v["families"].as_array().unwrap().len(), 1);
-    // Naming a placeholder directly is refused, not downloaded.
     let out = dupey()
         .arg("fingerprint")
         .arg(cloud.join("online_only.png"))
@@ -701,13 +681,10 @@ fn scanned_paths_of(v: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
-/// OneDrive for Mac keeps some placeholders as zero-filled stubs that carry
-/// no `SF_DATALESS` flag, only this extended attribute.
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_onedrive_stub_files_are_skipped_not_reported_as_corrupt() {
     let dir = photo_dir("mac-onedrive-stub");
-    // A zero-filled "PNG": exactly what such a stub looks like when read.
     let stub = dir.join("stub.png");
     std::fs::write(&stub, vec![0u8; 4096]).unwrap();
     let real_but_unmarked = dir.join("unmarked_zero.png");
@@ -732,8 +709,6 @@ fn macos_onedrive_stub_files_are_skipped_not_reported_as_corrupt() {
         .collect();
     assert_eq!(skipped.len(), 1, "{skipped:?}");
     assert!(skipped[0].ends_with("stub.png"));
-    // Without the marker the same bytes are an honest decode error: only
-    // the placeholder marker earns a skip.
     let errors: Vec<String> = v["errors"]
         .as_array()
         .unwrap()
@@ -747,8 +722,6 @@ fn macos_onedrive_stub_files_are_skipped_not_reported_as_corrupt() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("cloud placeholder"));
 }
 
-/// A folder the scan cannot read must show up in `errors[]`: silently
-/// dropping it would let a whole subtree look like "no duplicates here".
 #[cfg(unix)]
 #[test]
 fn unreadable_directories_are_reported_not_silently_dropped() {
@@ -758,7 +731,6 @@ fn unreadable_directories_are_reported_not_silently_dropped() {
     std::fs::create_dir_all(&locked).unwrap();
     std::fs::copy(dir.join("photo.png"), locked.join("hidden_copy.png")).unwrap();
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
-    // Root ignores permission bits; the check is only meaningful otherwise.
     let readable = std::fs::read_dir(&locked).is_ok();
 
     let v = scan_json(&dir, &[]);
@@ -774,6 +746,5 @@ fn unreadable_directories_are_reported_not_silently_dropped() {
         .collect();
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(errors[0].ends_with("locked_folder"), "{errors:?}");
-    // The rest of the tree is still scanned.
     assert_eq!(v["families"].as_array().unwrap().len(), 1);
 }

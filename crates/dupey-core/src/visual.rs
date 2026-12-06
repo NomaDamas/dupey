@@ -1,32 +1,3 @@
-//! Image duplicates: exact pixel match plus a fast perceptual near match.
-//!
-//! The same rule as for documents applies: never hash raw file bytes. A PNG
-//! re-saved as BMP, or a JPEG with its EXIF rewritten, is the same picture,
-//! so the image is decoded first (EXIF orientation applied, transparency
-//! composited over white where only luminance is needed) and the pixels are
-//! what get hashed.
-//!
-//! Two layers, both computed in a single streaming pass over the decoded
-//! rows, so no second copy of the image is ever built:
-//!
-//! * **exact**: SHA-256 over the dimensions and every pixel as RGBA8.
-//! * **near**: a 128-bit [`PerceptualHash`]: a 64-bit DCT hash (low
-//!   frequencies of a 32x32 luminance thumbnail, thresholded at their
-//!   median) next to a 64-bit gradient hash (left-vs-right neighbours on a
-//!   9x8 grid). The DCT half survives resizing, recompression and gamma;
-//!   the gradient half rejects structurally different images the DCT half
-//!   alone can confuse. Similarity is `1 - hamming / 128`.
-//!
-//! Near candidates come from multi-index hashing: split the 128 bits into
-//! `k + 1` disjoint chunks; two hashes within `k` bits must agree exactly on
-//! at least one chunk (pigeonhole), so a handful of sorted-table lookups
-//! replaces the all-pairs comparison and loses no pair within `k`. Every
-//! candidate is then verified by an exact popcount.
-//!
-//! Images with no detail (solid colours, blank scans) carry no perceptual
-//! hash: their thumbnails cannot be told apart, so they only ever match by
-//! exact pixels. Rotation, mirroring and cropping are not detected.
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -39,50 +10,31 @@ use zenpixels::{AlphaMode, PixelFormat};
 use crate::error::{Error, Result};
 use crate::family::{Family, FamilyEdge, FamilyMember, Relation, UnionFind};
 
-/// Perceptual similarity (`1 - hamming / 128`) required for a `near` image
-/// match. Equals 12 differing bits of 128.
 pub const DEFAULT_IMAGE_THRESHOLD: f64 = 0.90;
-/// Width of a [`PerceptualHash`].
 pub const IMAGE_HASH_BITS: u32 = 128;
 
-/// Side of the luminance thumbnail the DCT hash is taken from.
 const DCT_SIDE: usize = 32;
-/// Low-frequency block kept from the DCT: 8x8 coefficients = 64 bits.
 const DCT_KEEP: usize = 8;
-/// Gradient grid: 9 columns x 8 rows gives 8 x 8 left-vs-right comparisons.
 const GRAD_COLS: usize = 9;
 const GRAD_ROWS: usize = 8;
-/// Thumbnails whose luminance varies less than this (standard deviation on
-/// a 0..255 scale) carry no structure worth hashing.
 const FLAT_STDDEV: f64 = 1.5;
-/// Decoded-image transient per pixel: the decoded buffer, an oriented copy
-/// when EXIF demands a quarter turn, and the per-row scratch buffers.
 const TRANSIENT_BYTES_PER_PIXEL: u64 = 8;
-/// Largest decoded image `fingerprint` will materialise (header-declared
-/// size), so a tiny file that claims gigapixels is refused, not allocated.
 const MAX_DECODED_BYTES: u64 = 1 << 30;
-/// Decoded-image transient per pixel for AVIF: the AV1 frame planes, the
-/// RGB output, and an oriented copy (measured ~7.5 B/px peak at 12 MP).
 const AVIF_TRANSIENT_BYTES_PER_PIXEL: u64 = 12;
-/// Domain tag so an image hash never collides with a text hash.
 const EXACT_DOMAIN: &[u8] = b"dupey-image-v1";
 
-/// 128-bit perceptual hash: high 64 bits DCT, low 64 bits gradient.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PerceptualHash(pub u128);
 
 impl PerceptualHash {
-    /// Differing bits, 0..=128.
     pub fn distance(self, other: Self) -> u32 {
         (self.0 ^ other.0).count_ones()
     }
 
-    /// `1 - distance / 128`: 1.0 for identical hashes.
     pub fn similarity(self, other: Self) -> f64 {
         1.0 - f64::from(self.distance(other)) / f64::from(IMAGE_HASH_BITS)
     }
 
-    /// 32 lowercase hex digits.
     pub fn to_hex(self) -> String {
         format!("{:032x}", self.0)
     }
@@ -104,15 +56,11 @@ impl serde::Serialize for PerceptualHash {
     }
 }
 
-/// What one image contributes to a scan.
 #[derive(Debug, Clone)]
 pub struct ImageFingerprint {
-    /// Dimensions after EXIF orientation.
     pub width: u32,
     pub height: u32,
-    /// SHA-256 (hex) of the oriented RGBA8 pixels.
     pub exact_hash: String,
-    /// `None` for images with no detail to hash.
     pub hash: Option<PerceptualHash>,
 }
 
@@ -134,9 +82,6 @@ fn decode_error(path: &Path, e: image::ImageError) -> Error {
     }
 }
 
-/// Upper bound on the transient bytes [`fingerprint`] needs, from the image
-/// header alone (no pixels are decoded). 0 when the header is unreadable;
-/// [`fingerprint`] then reports the real error.
 pub fn decode_cost(path: &Path) -> u64 {
     if is_avif(path) {
         return avif_probe(path)
@@ -151,21 +96,12 @@ pub fn decode_cost(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// Hamming budget for a similarity threshold: pairs within it are `near`.
-///
-/// Capped at 127 bits: a budget of the full width would make every pair a
-/// candidate.
 pub fn max_distance(threshold: f64) -> u32 {
     ((1.0 - threshold) * f64::from(IMAGE_HASH_BITS) + 1e-9)
         .floor()
         .clamp(0.0, f64::from(IMAGE_HASH_BITS - 1)) as u32
 }
 
-/// Decode `path` and compute its exact and perceptual fingerprints.
-///
-/// The codec is chosen from the file's content, not its extension. Animated
-/// formats contribute their first frame. AVIF is decoded by a pure-Rust AV1
-/// decoder; HEIC/HEIF (HEVC) is deliberately not supported.
 pub fn fingerprint(path: &Path) -> Result<ImageFingerprint> {
     let img = if is_avif(path) {
         decode_avif_guarded(path, MAX_DECODED_BYTES)?
@@ -175,7 +111,6 @@ pub fn fingerprint(path: &Path) -> Result<ImageFingerprint> {
     Ok(fingerprint_pixels(&img))
 }
 
-/// Decode a PNG/JPEG/GIF/BMP/WebP/TIFF with EXIF orientation applied.
 fn decode_raster(path: &Path) -> Result<DynamicImage> {
     let mut decoder = reader(path)?
         .into_decoder()
@@ -199,9 +134,6 @@ fn too_large(path: &Path, declared: u64, limit: u64) -> Error {
     }
 }
 
-/// Whether the file starts with an `ftyp` box naming `avif` or `avis`.
-/// HEIC/HEIF carry other brands and are left to the raster path, which
-/// reports them as unsupported.
 fn is_avif(path: &Path) -> bool {
     use std::io::Read;
     let mut head = [0u8; 64];
@@ -214,7 +146,6 @@ fn is_avif(path: &Path) -> bool {
     }
     let size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
     let end = size.clamp(16, n);
-    // major brand, then (skipping minor version) compatible brands.
     let major = &head[8..12];
     let compatible = head[16..end].chunks_exact(4);
     std::iter::once(major)
@@ -222,9 +153,6 @@ fn is_avif(path: &Path) -> bool {
         .any(|b| b == b"avif" || b == b"avis")
 }
 
-/// One-line decoder error text. The decoder's errors carry a multi-line
-/// `at <source file>:<line>` trace that names the machine that built it;
-/// only the cause belongs in `errors[]`.
 fn avif_message(e: &dyn std::fmt::Display) -> String {
     let text = e.to_string();
     format!(
@@ -238,9 +166,6 @@ fn avif_decoder(path: &Path, data: &[u8], max_bytes: u64) -> Result<zenavif::Man
         path: path.to_path_buf(),
         message: avif_message(e),
     };
-    // One thread: the scan already decodes many files in parallel.
-    // Backstop for headers that lie: twice what the byte cap allows, so the
-    // explicit size check above it reports ordinary oversize files.
     let max_pixels = u32::try_from(max_bytes / 3 * 2).unwrap_or(u32::MAX);
     let config = zenavif::DecoderConfig::new()
         .threads(1)
@@ -266,11 +191,6 @@ fn avif_probe(path: &Path) -> Result<zenavif::ImageInfo> {
 /// photos. A dedicated thread makes the result independent of the caller.
 const AVIF_DECODE_STACK_BYTES: usize = 64 << 20;
 
-/// [`decode_avif`] on its own thread, with decoder panics turned into errors.
-///
-/// The AV1 decoder indexes out of bounds on some real files (ImageMagick
-/// 4:4:4 screenshots hit its loop-restoration SIMD). One such file must
-/// cost one `errors[]` entry, not the whole scan.
 fn decode_avif_guarded(path: &Path, max_bytes: u64) -> Result<DynamicImage> {
     let crashed = || Error::Extract {
         path: path.to_path_buf(),
@@ -289,8 +209,6 @@ fn decode_avif_guarded(path: &Path, max_bytes: u64) -> Result<DynamicImage> {
     })
 }
 
-/// Decode an AVIF to 8/16-bit pixels with `irot`/`imir` applied. Rotation
-/// comes first, then the mirror, the order the container defines.
 fn decode_avif(path: &Path, max_bytes: u64) -> Result<DynamicImage> {
     let err = |message: String| Error::Extract {
         path: path.to_path_buf(),
@@ -342,13 +260,9 @@ fn decode_avif(path: &Path, max_bytes: u64) -> Result<DynamicImage> {
     Ok(img)
 }
 
-/// Move the decoder's pixel buffer into a `DynamicImage` without a copy
-/// when its rows are tightly packed.
 fn avif_to_image(pixels: zenavif::PixelBuffer) -> std::result::Result<DynamicImage, String> {
     let (w, h) = (pixels.width(), pixels.height());
     let descriptor = pixels.descriptor();
-    // Straight alpha is guaranteed by the decoder; premultiplied input is
-    // un-premultiplied before it gets here.
     debug_assert!(descriptor.alpha != Some(AlphaMode::Premultiplied));
     let format = descriptor.format;
     let row_bytes = w as usize * format.bytes_per_pixel();
@@ -408,7 +322,6 @@ enum Layout {
     Rgba,
 }
 
-/// Raw samples of a decoded image: 8-bit bytes or 16-bit words.
 enum Samples<'a> {
     Eight(Layout, &'a [u8]),
     Sixteen(Layout, &'a [u16]),
@@ -426,7 +339,6 @@ impl Layout {
 }
 
 fn luma(r: u8, g: u8, b: u8) -> u8 {
-    // Rec. 709 weights scaled to 256.
     ((u32::from(r) * 54 + u32::from(g) * 183 + u32::from(b) * 19) >> 8) as u8
 }
 
@@ -444,8 +356,6 @@ fn over_white(c: u8, alpha: u8) -> u8 {
     ((c * a + 255 * (255 - a) + 127) / 255) as u8
 }
 
-/// One pass over the rows: SHA-256 of the RGBA8 pixels and both luminance
-/// grids, with nothing materialised but one row of scratch.
 fn fingerprint_pixels(img: &DynamicImage) -> ImageFingerprint {
     let converted;
     let samples = match img {
@@ -458,7 +368,6 @@ fn fingerprint_pixels(img: &DynamicImage) -> ImageFingerprint {
         DynamicImage::ImageRgb16(b) => Samples::Sixteen(Layout::Rgb, b.as_raw()),
         DynamicImage::ImageRgba16(b) => Samples::Sixteen(Layout::Rgba, b.as_raw()),
         other => {
-            // Float images: quantise once to RGBA8.
             converted = other.to_rgba8();
             Samples::Eight(Layout::Rgba, converted.as_raw())
         }
@@ -472,14 +381,9 @@ fn fingerprint_pixels(img: &DynamicImage) -> ImageFingerprint {
     let mut thumb = Grid::new(w, h, DCT_SIDE, DCT_SIDE);
     let mut grad = Grid::new(w, h, GRAD_COLS, GRAD_ROWS);
     let mut rgba = vec![0u8; w * 4];
-    // Luminance keeps the source's own precision (0..=255 for 8-bit images,
-    // 0..=65535 for 16-bit ones), so a dim 10-bit decode is not crushed
-    // into a handful of 8-bit levels before it is hashed.
     let mut lum = vec![0u16; w];
     let flat_stddev = match samples {
         Samples::Eight(..) => FLAT_STDDEV,
-        // The same 1.5 levels, in units of a 10-bit sample (the lowest depth
-        // that reaches this path): 64 sixteen-bit counts per level.
         Samples::Sixteen(..) => FLAT_STDDEV * 64.0,
     };
 
@@ -595,19 +499,12 @@ fn fingerprint_pixels(img: &DynamicImage) -> ImageFingerprint {
     }
 }
 
-/// Area-averaging downscale of a luminance image to `cols x rows` cells,
-/// fed one row at a time. Every source pixel lands in the cell it overlaps;
-/// when the source is smaller than the grid, cells repeat source pixels.
 struct Grid {
     cols: usize,
     rows: usize,
-    /// Half-open source-column range of each cell column.
     x_range: Vec<(usize, usize)>,
-    /// Half-open range of cell rows each source row feeds.
     y_cells: Vec<(usize, usize)>,
-    /// Sum over source rows of the per-row cell averages.
     acc: Vec<f64>,
-    /// Source rows accumulated into each cell row.
     seen: Vec<u32>,
 }
 
@@ -657,8 +554,6 @@ impl Grid {
     fn finish(&self) -> Vec<f64> {
         let mut out = self.acc.clone();
         for r in 0..self.rows {
-            // Every cell row is fed by at least one source row: spans are
-            // never empty.
             let n = f64::from(self.seen[r].max(1));
             for v in &mut out[r * self.cols..(r + 1) * self.cols] {
                 *v /= n;
@@ -668,9 +563,6 @@ impl Grid {
     }
 }
 
-/// 64-bit DCT hash of a 32x32 luminance thumbnail, or `None` when it is
-/// flat. The DC term is left out (it only encodes brightness); every other
-/// kept coefficient contributes one bit: above the median of those, or not.
 fn dct_hash(thumb: &[f64], flat_stddev: f64) -> Option<u64> {
     let n = DCT_SIDE as f64;
     let mean = thumb.iter().sum::<f64>() / thumb.len() as f64;
@@ -678,14 +570,12 @@ fn dct_hash(thumb: &[f64], flat_stddev: f64) -> Option<u64> {
     if variance.sqrt() < flat_stddev {
         return None;
     }
-    // basis[u][x] = cos(pi * (2x + 1) * u / 2N)
     let mut basis = [[0.0f64; DCT_SIDE]; DCT_KEEP];
     for (u, row) in basis.iter_mut().enumerate() {
         for (x, v) in row.iter_mut().enumerate() {
             *v = (std::f64::consts::PI * (2.0 * x as f64 + 1.0) * u as f64 / (2.0 * n)).cos();
         }
     }
-    // Rows first: tmp[u][x] = sum_y basis[u][y] * thumb[y][x].
     let mut tmp = [[0.0f64; DCT_SIDE]; DCT_KEEP];
     for u in 0..DCT_KEEP {
         for y in 0..DCT_SIDE {
@@ -713,8 +603,6 @@ fn dct_hash(thumb: &[f64], flat_stddev: f64) -> Option<u64> {
     Some(bits)
 }
 
-/// 64-bit gradient hash: bit `r * 8 + c` is set when cell `(r, c)` is
-/// brighter than its right neighbour.
 fn gradient_hash(grid: &[f64]) -> u64 {
     let mut bits = 0u64;
     for r in 0..GRAD_ROWS {
@@ -727,7 +615,6 @@ fn gradient_hash(grid: &[f64]) -> u64 {
     bits
 }
 
-/// One scanned image ready for clustering.
 #[derive(Debug, Clone)]
 pub struct ScannedImage {
     pub path: PathBuf,
@@ -745,7 +632,6 @@ impl ScannedImage {
     }
 }
 
-/// A verified image pair, by index.
 #[derive(Debug, Clone, Copy)]
 struct ImageEdge {
     relation: Relation,
@@ -760,7 +646,6 @@ impl ImageEdge {
             .map_or(1.0, |d| 1.0 - f64::from(d) / f64::from(IMAGE_HASH_BITS))
     }
 
-    /// Exact beats near, then the closer pair wins.
     fn strength(&self) -> f64 {
         let base = if self.relation == Relation::Exact {
             2.0
@@ -771,19 +656,11 @@ impl ImageEdge {
     }
 }
 
-/// Group images into families of 2+ members: pixel-identical copies
-/// (`exact`) and perceptual matches within `threshold` (`near`).
-///
-/// Perceptual matches are transitive, as for documents: a chain of similar
-/// frames is one family, with every merging pair kept as an edge. Family ids
-/// start at 0 and follow the order of each family's first image.
 pub fn cluster_images(images: &[ScannedImage], threshold: f64) -> Vec<Family> {
     let k = max_distance(threshold);
     let mut uf = UnionFind::new(images.len());
     let mut edges: Vec<ImageEdge> = Vec::new();
 
-    // Exact: identical decoded pixels. The first image of a group stands in
-    // for it in the perceptual stage.
     let mut by_hash: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, img) in images.iter().enumerate() {
         by_hash.entry(&img.exact_hash).or_default().push(i);
@@ -804,9 +681,6 @@ pub fn cluster_images(images: &[ScannedImage], threshold: f64) -> Vec<Family> {
         }
     }
 
-    // Near: multi-index candidates over the representatives, verified by
-    // popcount, merged in ascending pair order so the result never depends
-    // on thread scheduling.
     let hashes: Vec<u128> = reps
         .iter()
         .map(|&i| images[i].hash.map_or(0, |h| h.0))
@@ -890,8 +764,6 @@ fn assemble(images: &[ScannedImage], uf: &mut UnionFind, edges: Vec<ImageEdge>) 
         .collect()
 }
 
-/// Describe a member by its strongest incident edge. `edges` is sorted
-/// strongest first.
 fn member(images: &[ScannedImage], i: usize, edges: &[ImageEdge]) -> FamilyMember {
     let edge = edges.iter().find(|e| e.a == i || e.b == i);
     FamilyMember {
@@ -906,16 +778,8 @@ fn member(images: &[ScannedImage], i: usize, edges: &[ImageEdge]) -> FamilyMembe
     }
 }
 
-/// Multi-index hashing over 128-bit hashes.
-///
-/// The bits are split into `k + 1` disjoint chunks. Two hashes at Hamming
-/// distance `<= k` differ in at most `k` chunks, so at least one chunk is
-/// identical: looking up each chunk of a query in a table sorted by that
-/// chunk finds every pair within `k`, whatever the corpus size.
 struct MultiIndex {
-    /// Bit range `[lo, hi)` of each chunk.
     bounds: Vec<(u32, u32)>,
-    /// Per chunk: `(chunk value, hash position)`, sorted.
     tables: Vec<Vec<(u64, u32)>>,
 }
 
@@ -931,7 +795,6 @@ fn chunk_value(hash: u128, lo: u32, hi: u32) -> u64 {
 
 impl MultiIndex {
     fn build(hashes: &[u128], k: u32) -> Self {
-        // At least two chunks so a chunk never needs more than 64 bits.
         let chunks = (k as usize + 1).clamp(2, IMAGE_HASH_BITS as usize);
         let bounds: Vec<(u32, u32)> = (0..chunks)
             .map(|c| {
@@ -956,14 +819,11 @@ impl MultiIndex {
         Self { bounds, tables }
     }
 
-    /// Positions `q > p` within `k` bits of `hashes[p]`, ascending, with
-    /// their distances.
     fn within(&self, hashes: &[u128], p: usize, k: u32) -> Vec<(usize, u32)> {
         let query = hashes[p];
         let mut found: Vec<u32> = Vec::new();
         for (&(lo, hi), table) in self.bounds.iter().zip(&self.tables) {
             let key = chunk_value(query, lo, hi);
-            // Entries are sorted by (value, position): start past `p`.
             let start = table.partition_point(|&e| e < (key, p as u32 + 1));
             found.extend(
                 table[start..]
@@ -1010,8 +870,6 @@ mod tests {
         }
     }
 
-    /// Partition into components by testing every pair: the definition the
-    /// multi-index must reproduce.
     fn brute_force(images: &[ScannedImage], k: u32) -> Vec<Vec<usize>> {
         let mut uf = UnionFind::new(images.len());
         for i in 0..images.len() {
@@ -1052,8 +910,6 @@ mod tests {
         out
     }
 
-    /// Planted neighbours at every distance up to `2k`, loners, exact
-    /// copies and hashless images.
     fn corpus(seed: u64, k: u32) -> Vec<ScannedImage> {
         let mut rng = Lcg(seed);
         let mut images = Vec::new();
@@ -1075,12 +931,10 @@ mod tests {
         for loner in 0..80 {
             push(Some(rng.hash()), format!("l{loner}"), &mut images);
         }
-        // Exact copies sharing one pixel hash.
         let shared = rng.hash();
         for _ in 0..3 {
             push(Some(shared), "same".to_string(), &mut images);
         }
-        // Flat images: no perceptual hash, exact only.
         for n in 0..3 {
             push(None, format!("flat{}", n % 2), &mut images);
         }
@@ -1108,8 +962,6 @@ mod tests {
             image(1, Some(base ^ 0b111), "b"),
             image(2, Some(base), "c"),
         ];
-        // 1 and 2 differ by 3 bits; 0 and 2 are the same perceptual hash but
-        // different pixels.
         let families = cluster_images(&images, DEFAULT_IMAGE_THRESHOLD);
         assert_eq!(families.len(), 1);
         let family = &families[0];
@@ -1148,7 +1000,6 @@ mod tests {
     fn avif_over_the_byte_cap_is_refused_before_decoding() {
         let fixture =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/avif/scene_q60.avif");
-        // 192 x 128 x 3 = 73_728 bytes of pixels.
         assert!(decode_avif(&fixture, 73_728).is_ok());
         let err = decode_avif(&fixture, 73_727).unwrap_err().to_string();
         assert!(err.contains("too large"), "{err}");
@@ -1169,7 +1020,6 @@ mod tests {
         let cells = grid.finish();
         assert_eq!(cells.len(), DCT_SIDE * DCT_SIDE);
         assert!(cells.iter().all(|v| (10.0..=60.0).contains(v)));
-        // Top-left cell is the top-left source pixel; bottom-right likewise.
         assert_eq!(cells[0], 10.0);
         assert_eq!(cells[DCT_SIDE * DCT_SIDE - 1], 60.0);
     }

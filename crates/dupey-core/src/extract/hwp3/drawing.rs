@@ -1,5 +1,3 @@
-//! Text in HWP 3.x drawing objects (file format specification, section 11).
-
 const MAX_OBJECTS: usize = 4096;
 const MAX_DEPTH: usize = 128;
 const MAX_TEXT_BYTES: usize = 64 * 1024 * 1024;
@@ -39,7 +37,6 @@ pub(super) fn extract_text(
     parse_list: &mut impl FnMut(&[u8]) -> Result<String, String>,
 ) -> Result<String, String> {
     let mut reader = Reader { remaining: data };
-    // Frame and object header lengths exclude their own four-byte length field.
     let frame = reader.block()?;
     if frame.len() < 24 {
         return Err("invalid HWP 3.x drawing frame header".into());
@@ -53,8 +50,6 @@ pub(super) fn extract_text(
     if count != 0 {
         walk(&mut reader, 0, &mut seen, &mut text, parse_list)?;
     }
-    // Group containers describe the tree but are excluded from the frame's
-    // declared object count. Both groups and shapes count toward our node cap.
     if seen.objects != count || !reader.remaining.is_empty() {
         return Err("HWP 3.x drawing object count or data length mismatch".into());
     }
@@ -112,16 +107,12 @@ fn read_object(
     let other_attributes = usize::from(options & (1 << 16) != 0) * 28
         + usize::from(options & (1 << 18) != 0) * 278
         + usize::from(options & (1 << 20) != 0) * 3;
-    // The specification explicitly permits the rotation flag without stored
-    // rotation attributes. Only omit them when the declared header lacks room.
     if options & (1 << 17) != 0 && attributes.remaining.len() >= other_attributes + 32 {
         attributes.take(32)?;
     }
     attributes.take(other_attributes)?;
     let mut had_textbox = false;
     if !attributes.remaining.is_empty() {
-        // Some writers include optional textbox data in the declared header;
-        // others put it immediately after the header, as section 11.3 describes.
         read_textbox(&mut attributes, text, parse_list)?;
         if !attributes.remaining.is_empty() {
             return Err("unrecognized HWP 3.x drawing header extension".into());
@@ -136,7 +127,6 @@ fn read_object(
         return Ok((kind, links));
     }
     if kind == 9 {
-        // Rotated arcs use their rotation attributes and have no detail blocks.
         return Ok((kind, links));
     }
     let info1 = reader.block()?;
@@ -245,10 +235,6 @@ mod tests {
 
     #[test]
     fn declared_object_count_excludes_nested_group_containers() {
-        // The real issue1892_hwp3_drawing_group_roundtrip document declares
-        // three objects for this five-node structure: two grouping containers,
-        // two lines, and one textbox. sample11 likewise declares 67 for 116
-        // nodes, including 49 containers. Grouping must not hide the text node.
         let mut objects = object(0, 2, 0, &[], &[0; 8]);
         objects.extend(object(0, 3, 0, &[], &[0; 8]));
         let line = [4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];

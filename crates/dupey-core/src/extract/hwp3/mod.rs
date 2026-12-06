@@ -1,7 +1,3 @@
-//! HWP 3.0 flat binary documents, per Hancom's HWP 3.0 revision 1.2 spec.
-//! Counts in paragraph headers are logical hchars; nested control payloads
-//! have independent byte lengths. Never substitute partial extraction on error.
-
 mod drawing;
 mod encoding;
 
@@ -72,7 +68,7 @@ pub(super) fn extract_hwp3(path: &Path, bytes: &[u8]) -> Result<CanonicalText> {
         if le16(info, 96) != 0 {
             return Err("password-encrypted HWP 3.0 is not supported".into());
         }
-        r.take(1008)?; // Summary fields are metadata, not document content.
+        r.take(1008)?;
         r.take(usize::from(le16(info, 126)))?;
         let raw = &bytes[r.pos..];
         let inflated;
@@ -90,7 +86,6 @@ pub(super) fn extract_hwp3(path: &Path, bytes: &[u8]) -> Result<CanonicalText> {
         let styles = usize::from(r.u16()?);
         r.take(styles * 238)?;
         paragraph_list(&mut r, 0)
-        // Remaining additional-information blocks contain embedded resources.
     };
     let text = parse().map_err(|message| Error::Extract {
         path: path.to_path_buf(),
@@ -156,7 +151,7 @@ fn paragraph_list(r: &mut Reader<'_>, depth: usize) -> ParseResult<String> {
 }
 
 fn nested(r: &mut Reader<'_>, depth: usize, out: &mut String) -> ParseResult<()> {
-    out.push('\t'); // Preserve empty cell/object boundaries.
+    out.push('\t');
     out.push_str(&paragraph_list(r, depth + 1)?);
     Ok(())
 }
@@ -166,7 +161,7 @@ fn control(r: &mut Reader<'_>, code: u16, depth: usize, out: &mut String) -> Par
         5 => {
             let n = r.common(code)?;
             r.take(n)?;
-        } // Field metadata; value follows in body.
+        }
         6 => {
             r.common(code)?;
             r.take(34)?;
@@ -194,7 +189,7 @@ fn control(r: &mut Reader<'_>, code: u16, depth: usize, out: &mut String) -> Par
             for _ in 0..count {
                 nested(r, depth, out)?;
             }
-            nested(r, depth, out)?; // Caption.
+            nested(r, depth, out)?;
         }
         11 => {
             r.common(code)?;
@@ -271,9 +266,6 @@ fn control(r: &mut Reader<'_>, code: u16, depth: usize, out: &mut String) -> Par
             let data = r.take(60)?;
             r.close(code)?;
             if le16(data, 0) == 1 {
-                // Normalize numbering notation rather than implementing page
-                // layout. Keep the display selectors and literal decorations:
-                // discarding them would collapse different custom bullets.
                 let level = usize::from(data[3]);
                 if level >= 7 {
                     return Err("invalid outline level".into());
@@ -313,7 +305,7 @@ fn control(r: &mut Reader<'_>, code: u16, depth: usize, out: &mut String) -> Par
                 return Err("truncated cross-reference target".into());
             }
             match data[0] {
-                0 => {} // A target stores only its name, not reference fields.
+                0 => {}
                 1 => {
                     if data.len() < 46 {
                         return Err("truncated cross-reference".into());

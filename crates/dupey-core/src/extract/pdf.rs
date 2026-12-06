@@ -1,10 +1,3 @@
-//! pdf extraction: embedded text only, via pdf_oxide (pure Rust).
-//!
-//! Creation metadata (Producer, Creator, CreationDate) is dropped.
-//! /ModDate is kept as internal provenance. Scanned PDFs yield empty
-//! text: they cannot take this pipeline and callers must treat them as
-//! having no comparable content.
-
 use std::any::Any;
 use std::path::Path;
 
@@ -65,8 +58,6 @@ fn panic_message(payload: &(dyn Any + Send)) -> &str {
         .unwrap_or("unknown panic")
 }
 
-/// /ModDate from the Info dictionary, parsed into a Timestamp.
-/// Missing timezone is treated as UTC.
 fn pdf_meta(document: &PdfDocument) -> DocMeta {
     let mut meta = DocMeta::default();
     let Some(info) = document
@@ -91,7 +82,6 @@ fn pdf_meta(document: &PdfDocument) -> DocMeta {
     meta
 }
 
-/// PDF date `D:YYYYMMDDHHmmSSOHH'mm'` -> ISO 8601 timestamp.
 fn parse_pdf_date(raw: &str) -> Option<jiff::Timestamp> {
     let d = raw.strip_prefix("D:").unwrap_or(raw);
     let digits: String = d.chars().filter(|c| c.is_ascii_digit()).collect();
@@ -138,7 +128,6 @@ mod tests {
     use crate::extract::docx::tests::write_tmp;
     use crate::extract::Format;
 
-    /// Build a minimal, valid single-page PDF with the given text lines.
     fn make_pdf(lines: &[&str], mod_date: Option<&str>) -> Vec<u8> {
         let mut content = String::from("BT /F1 12 Tf 12 TL 72 720 Td\n");
         for (i, line) in lines.iter().enumerate() {
@@ -260,8 +249,6 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// Minimal Type0/CID font PDF that makes pdf-extract 0.12 panic with
-    /// `unsupported encoding UniKS-UCS2-H`.
     fn make_unsupported_cjk_pdf() -> Vec<u8> {
         let content = "BT /F1 12 Tf 72 720 Td <0041> Tj ET\n";
         let objects = [

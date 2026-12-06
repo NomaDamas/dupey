@@ -1,14 +1,3 @@
-//! Cluster documents into families (exact / near / contains).
-//!
-//! exact groups by SHA-256 of canonical text, near uses LSH over MinHash
-//! candidates verified with exact shingle Jaccard at the near threshold
-//! (default 0.90), contains uses shingle containment at its own, stricter
-//! threshold (default 0.96) for the draft-inside-final case. Both relations
-//! are computed for every candidate pair, and every verified pair is kept as
-//! a [`FamilyEdge`] so callers can see why a family exists instead of being
-//! handed a single collapsed label. Documents with no comparable text only
-//! cluster when their original bytes are exact matches.
-
 use std::path::PathBuf;
 
 use rayon::prelude::*;
@@ -28,10 +17,6 @@ pub enum Relation {
     Contains,
 }
 
-/// How a whole family holds together.
-///
-/// `Mixed` exists so a family that is part near and part contains is never
-/// folded into whichever label happens to win a priority list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FamilyLabel {
@@ -41,22 +26,14 @@ pub enum FamilyLabel {
     Mixed,
 }
 
-/// One verified pair inside a family: the evidence that produced a merge.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FamilyEdge {
     pub relation: Relation,
-    /// For `contains`, the container. Otherwise the lower-indexed document.
     pub a: PathBuf,
-    /// For `contains`, the document living inside `a`.
     pub b: PathBuf,
-    /// MinHash Jaccard estimate for a text pair; perceptual-hash similarity
-    /// (`1 - hamming / 128`) for an image pair.
     pub near_score: f64,
-    /// Exact shingle Jaccard for a text pair; `None` for images.
     pub jaccard: Option<f64>,
-    /// `|a ∩ b| / |b|`: how much of `b` lives inside `a`. `None` for images.
     pub containment: Option<f64>,
-    /// Perceptual-hash Hamming distance for an image pair, in bits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hamming: Option<u32>,
 }
@@ -65,18 +42,11 @@ pub struct FamilyEdge {
 pub struct FamilyMember {
     pub path: PathBuf,
     pub exact_hash: String,
-    /// Relation of this member's strongest verified edge: how it actually
-    /// joined the family, never a fallback guess.
     pub relation: Relation,
-    /// The other endpoint of that edge.
     pub joined_with: Option<PathBuf>,
-    /// MinHash Jaccard estimate against `joined_with`.
     pub near_score: Option<f64>,
-    /// Exact shingle Jaccard against `joined_with`.
     pub jaccard: Option<f64>,
-    /// Shingle containment against `joined_with`.
     pub containment: Option<f64>,
-    /// Perceptual-hash Hamming distance to `joined_with` (images only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hamming: Option<u32>,
 }
@@ -85,12 +55,10 @@ pub struct FamilyMember {
 pub struct Family {
     pub id: u32,
     pub members: Vec<FamilyMember>,
-    /// Every verified pair in this family, in stable path order.
     pub edges: Vec<FamilyEdge>,
 }
 
 impl Family {
-    /// The family-wide relation, or `Mixed` when members joined differently.
     pub fn label(&self) -> FamilyLabel {
         let mut relations = self.members.iter().map(|m| m.relation);
         let first = match relations.next() {
@@ -108,22 +76,10 @@ impl Family {
     }
 }
 
-/// Thresholds for [`cluster`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClusterConfig {
-    /// Exact shingle Jaccard required for a `near` merge.
     pub near_threshold: f64,
-    /// Shingle containment required for a `contains` merge. Kept separate
-    /// from `near_threshold` because containment divides by the smaller
-    /// document and is therefore much easier to satisfy.
     pub contains_threshold: f64,
-    /// Jaccard floor a `contains` pair must also clear.
-    ///
-    /// Containment alone says nothing about size: a two-page fragment is
-    /// fully "contained" in a fifty-page report it shares a header with.
-    /// Left unbounded, such fragments bridge unrelated documents into one
-    /// enormous component. The floor keeps contains to pairs that are still
-    /// substantially the same document.
     pub contains_min_jaccard: f64,
 }
 
@@ -147,19 +103,14 @@ impl ClusterConfig {
     }
 }
 
-/// Bottom-k sketch width: k smallest shingle hashes per document.
-/// If one document's k-sketch is a subset of another's shingles, it is a
-/// containment candidate (recall-friendly; candidates are verified).
 pub const SKETCH_K: usize = 64;
 
-/// One scanned document ready for clustering.
 #[derive(Debug, Clone)]
 pub struct ScannedDoc {
     pub path: PathBuf,
     pub exact_hash: String,
     pub byte_hash: Option<String>,
     pub sig: NearSignature,
-    /// Sorted shingle set; may keep everything past its prefix on disk.
     pub shingles: Shingles,
 }
 
@@ -196,33 +147,16 @@ impl ScannedDoc {
         doc
     }
 
-    /// The `SKETCH_K` smallest shingle hashes: the inverted-index key for
-    /// containment candidate generation.
     pub fn sketch(&self) -> &[u64] {
         let prefix = self.shingles.prefix();
         &prefix[..prefix.len().min(SKETCH_K)]
     }
 
-    /// Scanned PDFs and empty files have no comparable content.
     fn comparable(&self) -> bool {
         !self.shingles.is_empty()
     }
 }
 
-/// Group comparable documents into families of 2+ members.
-///
-/// LSH runs at a loose MinHash candidate threshold (0.8) and a bottom-k
-/// sketch index covers containment candidates LSH bands cannot see. Every
-/// candidate is then verified in parallel: one merge intersect yields the
-/// exact Jaccard and both containment directions at once, so near and
-/// contains are always both evaluated for the same pair. Verified pairs are
-/// unioned sequentially in sorted order, which keeps the result identical
-/// run to run regardless of how the work was scheduled.
-/// Backward-compatible clustering entry point.
-///
-/// Existing `dupey-core` consumers pass one threshold; preserve that API and
-/// use the new contains defaults unless the caller opts into
-/// [`cluster_with_config`].
 pub fn cluster(docs: &[ScannedDoc], threshold: f64) -> Vec<Family> {
     cluster_with_config(
         docs,
@@ -233,19 +167,12 @@ pub fn cluster(docs: &[ScannedDoc], threshold: f64) -> Vec<Family> {
     )
 }
 
-/// Cluster with independent near and contains thresholds.
-///
-/// # Panics
-///
-/// If a document's shingles live in a [`crate::ShingleStore`] that can no
-/// longer be read.
 pub fn cluster_with_config(docs: &[ScannedDoc], config: &ClusterConfig) -> Vec<Family> {
     let threshold = config.near_threshold;
     let candidate_threshold = MINHASH_CANDIDATE_THRESHOLD.min(threshold);
     let comp: Vec<usize> = (0..docs.len()).filter(|&i| docs[i].comparable()).collect();
     let mut uf = UnionFind::new(docs.len());
 
-    // exact: same canonical SHA-256.
     let mut by_hash: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
     for &i in &comp {
         by_hash.entry(&docs[i].exact_hash).or_default().push(i);
@@ -255,8 +182,6 @@ pub fn cluster_with_config(docs: &[ScannedDoc], config: &ClusterConfig) -> Vec<F
             uf.union(group[0], i);
         }
     }
-    // Empty extraction cannot support fuzzy comparison, but byte-identical
-    // files are still exact duplicates (for example, copied scanned PDFs).
     let mut by_byte_hash: std::collections::HashMap<&str, Vec<usize>> =
         std::collections::HashMap::new();
     for (i, doc) in docs.iter().enumerate() {
@@ -272,40 +197,23 @@ pub fn cluster_with_config(docs: &[ScannedDoc], config: &ClusterConfig) -> Vec<F
         }
     }
 
-    // near / contains: candidate generation, every candidate verified.
-    // LSH covers near; a bottom-k inverted index covers containment of
-    // documents too small for LSH bands to see (draft inside final).
     let candidates = CandidateIndex::build(docs, &comp, candidate_threshold);
 
     let mut edges: Vec<VerifiedEdge> = Vec::new();
     for &i in &comp {
-        // Exact copies are evidence too: record them so every member of an
-        // exact family can point at the twin it matched.
         if let Some(group) = by_hash.get(docs[i].exact_hash.as_str()) {
             if group[0] != i {
                 edges.push(VerifiedEdge::exact(group[0], i));
             }
         }
     }
-    // Byte-identical files with no comparable text are exact duplicates as
-    // well, and their members need the same evidence trail.
     for group in by_byte_hash.values() {
         for &i in &group[1..] {
             edges.push(VerifiedEdge::exact(group[0], i));
         }
     }
 
-    // Verification is the expensive stage and pairs are independent, so a
-    // chunk of candidates is verified in parallel and then unioned
-    // sequentially in sorted order. Chunking keeps the sequential loop's
-    // best optimisation -- skipping pairs already joined by an earlier
-    // merge -- while still filling every core. Chunk size is a constant and
-    // candidates arrive in ascending order, so the outcome never depends on
-    // thread scheduling or on how many threads rayon happens to use.
     const VERIFY_CHUNK: usize = 512;
-    // A merge intersect costs about one pass over both shingle vectors.
-    // Below this much total work, rayon's fork/join costs more than the
-    // comparisons it spreads out, so short documents stay on one thread.
     const PARALLEL_MIN_WORK: usize = 1 << 20;
     let mut pairs = candidates.pairs(docs, &comp);
     let mut chunk: Vec<(usize, usize)> = Vec::with_capacity(VERIFY_CHUNK);
@@ -338,7 +246,6 @@ pub fn cluster_with_config(docs: &[ScannedDoc], config: &ClusterConfig) -> Vec<F
     drop(pairs);
     drop(candidates);
 
-    // Components with 2+ members become families.
     let mut components: std::collections::HashMap<usize, Vec<usize>> =
         std::collections::HashMap::new();
     for (i, doc) in docs.iter().enumerate() {
@@ -349,8 +256,6 @@ pub fn cluster_with_config(docs: &[ScannedDoc], config: &ClusterConfig) -> Vec<F
     let mut groups: Vec<Vec<usize>> = components.into_values().filter(|g| g.len() >= 2).collect();
     groups.sort_by_key(|g| g[0]);
 
-    // Bucket edges by family in one pass: scanning every edge per family
-    // would be quadratic on corpora with many families.
     let mut family_of: Vec<Option<usize>> = vec![None; docs.len()];
     for (id, group) in groups.iter().enumerate() {
         for &i in group {
@@ -390,27 +295,13 @@ pub fn cluster_with_config(docs: &[ScannedDoc], config: &ClusterConfig) -> Vec<F
     families
 }
 
-// gaoya requires bands x width == signature length (128). 16x8 retrieves a
-// MinHash-0.8 pair with ~94.7% probability while suppressing the much larger
-// population below the candidate gate.
 const LSH_BANDS: usize = 16;
 const LSH_BAND_WIDTH: usize = 8;
 
-/// Sketch values held by more documents than this are not indexed.
-///
-/// Ubiquitous values (padding shingles, shared boilerplate) discriminate
-/// nothing: containment needs hundreds of shared shingles. The cap still
-/// keeps draft-vs-many-revisions queries intact.
 const MAX_SKETCH_DF: usize = 64;
 
-/// Candidate pairs for near/contains verification.
-///
-/// Pairs come out one document at a time, in ascending `(i, j)` order and
-/// without duplicates, so the full candidate set -- tens of millions of
-/// pairs on large corpora -- never exists in memory at once.
 struct CandidateIndex {
     lsh: gaoya::minhash::MinHashIndex<u64, u32, gaoya::minhash::VecContainer<u32>>,
-    /// `(sketch value, document)` sorted by value, rare values only.
     postings: Vec<(u64, u32)>,
 }
 
@@ -452,9 +343,6 @@ impl CandidateIndex {
             .flat_map(move |&i| self.partners(docs, i).into_iter().map(move |j| (i, j)))
     }
 
-    /// Candidates `j > i` for document `i`, ascending and deduplicated.
-    /// Both sources are symmetric, so listing only larger partners yields
-    /// every pair exactly once.
     fn partners(&self, docs: &[ScannedDoc], i: usize) -> Vec<usize> {
         let mut partners: Vec<usize> = self
             .lsh
@@ -470,9 +358,6 @@ impl CandidateIndex {
                     break;
                 }
                 let j = j as usize;
-                // Skip exact copies: they are already joined, and popular
-                // sketch values otherwise make candidate collection
-                // quadratic on template-heavy corpora.
                 if j > i && docs[i].exact_hash != docs[j].exact_hash {
                     partners.push(j);
                 }
@@ -488,16 +373,6 @@ fn doc_id(i: usize) -> u32 {
     u32::try_from(i).expect("dupey indexes at most u32::MAX documents")
 }
 
-/// Verify one candidate pair against both relations.
-///
-/// A single merge intersect produces Jaccard and both containment
-/// directions, so near and contains are always evaluated together and the
-/// pair is described by whichever relation it actually satisfies.
-///
-/// # Panics
-///
-/// If a document's shingles live in a [`crate::ShingleStore`] that can no
-/// longer be read.
 fn verify_pair(
     docs: &[ScannedDoc],
     i: usize,
@@ -505,26 +380,15 @@ fn verify_pair(
     config: &ClusterConfig,
 ) -> Option<VerifiedEdge> {
     if docs[i].exact_hash == docs[j].exact_hash {
-        // Already covered by an exact edge; a second near edge for the same
-        // pair would be duplicate evidence.
         return None;
     }
     let (sa, sb) = (&docs[i].shingles, &docs[j].shingles);
-    // Smallest intersection that could satisfy either relation:
-    //   jaccard  = s / (|a| + |b| - s) >= t   <=>  s >= t(|a| + |b|) / (1 + t)
-    //   contains = s / min(|a|, |b|)   >= c   <=>  s >= c * min(|a|, |b|)
-    // and contains additionally has to clear the Jaccard floor. Anything
-    // below both relations' floors is not a family under any label, so the
-    // intersect can stop as soon as it becomes unreachable.
     let total = (sa.len() + sb.len()) as f64;
     let jaccard_floor = |t: f64| t * total / (1.0 + t);
     let near_floor = jaccard_floor(config.near_threshold);
     let contains_floor = (config.contains_threshold * sa.len().min(sb.len()) as f64)
         .max(jaccard_floor(config.contains_min_jaccard));
     let min_shared = near_floor.min(contains_floor).ceil().max(0.0) as usize;
-    // The in-memory prefixes bound the overlap exactly from above. A pair
-    // that cannot reach the floor is one `overlap_at_least` would reject
-    // anyway, so it is dropped here without reading either full set.
     if shared_upper_bound(sa.prefix(), sa.len(), sb.prefix(), sb.len()) < min_shared {
         return None;
     }
@@ -544,7 +408,6 @@ fn verify_pair(
     if stats.max_containment() >= config.contains_threshold
         && stats.jaccard >= config.contains_min_jaccard
     {
-        // b_in_a means every shingle of j sits inside i: i is the container.
         let (container, contained) = if stats.b_in_a >= stats.a_in_b {
             (i, j)
         } else {
@@ -568,8 +431,6 @@ fn load_full(shingles: &Shingles) -> std::borrow::Cow<'_, [u64]> {
         .unwrap_or_else(|e| panic!("reading shingles back from the shingle store: {e}"))
 }
 
-/// A verified pair while clustering: document indices, not paths, so the hot
-/// loops compare and sort integers instead of cloning path buffers.
 #[derive(Debug, Clone, Copy)]
 struct VerifiedEdge {
     relation: Relation,
@@ -617,7 +478,6 @@ impl VerifiedEdge {
     }
 }
 
-/// Evidence strength: exact beats near beats contains, then score.
 fn edge_rank(edge: &VerifiedEdge) -> f64 {
     let base = match edge.relation {
         Relation::Exact => 2.0,
@@ -627,11 +487,7 @@ fn edge_rank(edge: &VerifiedEdge) -> f64 {
     base + edge.jaccard.max(edge.containment)
 }
 
-/// Describe a member by its strongest verified edge instead of guessing a
-/// relation against an anchor it may never have been compared with.
 fn member_from_edges(docs: &[ScannedDoc], i: usize, edges: &[VerifiedEdge]) -> FamilyMember {
-    // `edges` is pre-sorted strongest first, so the first incident edge is
-    // this member's best evidence.
     match edges.iter().find(|e| e.touches(i)) {
         Some(edge) => FamilyMember {
             path: docs[i].path.clone(),
@@ -694,14 +550,10 @@ mod tests {
         ScannedDoc::from_text(PathBuf::from(name), text)
     }
 
-    /// The document's complete shingle set.
     fn full(d: &ScannedDoc) -> Vec<u64> {
         d.shingles.load().unwrap().into_owned()
     }
 
-    // Most tests exercise the configurable entry point. Keep the short name
-    // local so the fixtures stay readable while the public `cluster` wrapper
-    // retains its historical `(docs, threshold)` contract.
     fn cluster(docs: &[ScannedDoc], config: &ClusterConfig) -> Vec<Family> {
         cluster_with_config(docs, config)
     }
@@ -721,9 +573,6 @@ mod tests {
             .join("\n")
     }
 
-    /// Deterministic pseudo-text with no shared template vocabulary.
-    /// Two different seeds share almost no character 5-grams, which lets a
-    /// test dial containment by mixing a shared block with unique bodies.
     fn noise(seed: u64, lines: usize) -> String {
         const SYLLABLES: &[char] = &[
             '가', '나', '다', '라', '마', '바', '사', '아', '자', '차', '카', '타', '파', '하',
@@ -743,8 +592,6 @@ mod tests {
         out
     }
 
-    /// `n` documents that share one boilerplate block and differ only in a
-    /// short unique body: the corporate-template shape from issue #3.
     fn template_siblings(n: usize, shared_lines: usize, body_lines: usize) -> Vec<ScannedDoc> {
         let boilerplate = noise(1, shared_lines);
         (0..n)
@@ -785,7 +632,6 @@ mod tests {
 
     #[test]
     fn template_siblings_do_not_form_one_family() {
-        // Issue #3: eight distinct API manuals on one corporate template.
         let docs = template_siblings(8, 93, 7);
         let families = cluster(&docs, &ClusterConfig::default());
         assert!(
@@ -797,8 +643,6 @@ mod tests {
 
     #[test]
     fn plain_addition_still_joins_by_contains() {
-        // Draft wholly inside the final: containment 1.0, the case contains
-        // exists for. A stricter contains threshold must not break it.
         let draft = noise(7, 40);
         let final_doc = format!("{draft}{}", noise(8, 40));
         let docs = vec![doc("초안.docx", &draft), doc("최종.docx", &final_doc)];
@@ -829,8 +673,6 @@ mod tests {
 
     #[test]
     fn member_reports_its_real_evidence_not_a_near_fallback() {
-        // draft ⊂ final joins by contains; an edit of the draft joins by
-        // near. No member may claim `near` without a near-grade Jaccard.
         let draft = noise(7, 40);
         let final_doc = format!("{draft}{}", noise(8, 40));
         let edited = draft.replacen('가', "나", 3);
@@ -859,8 +701,6 @@ mod tests {
             }
         }
 
-        // 최종.docx only ever matched by containment, so that is what it
-        // must report -- with the counterpart named.
         let container = families[0]
             .members
             .iter()
@@ -1002,8 +842,6 @@ mod tests {
         let mut candidate = doc("different.hwp", &extended_text);
         assert!(exact_jaccard(&full(&base_doc), &full(&candidate)) < DEFAULT_NEAR_THRESHOLD);
         assert!(containment(&full(&candidate), &full(&base_doc)) >= DEFAULT_NEAR_THRESHOLD);
-        // Simulate a MinHash overestimate deterministically: final near
-        // judgment must still use the complete shingle sets.
         candidate.sig = base_doc.sig.clone();
         let docs = vec![base_doc, candidate];
         let families = cluster(&docs, &ClusterConfig::default());
@@ -1021,8 +859,6 @@ mod tests {
     #[test]
     fn contains_family() {
         let draft = paragraphs("초안", 10);
-        // Appendix uses wholly different vocabulary so Jaccard stays well
-        // below the near threshold while containment stays 1.0.
         let appendix = [
             "부록 A: 분기별 매출 측정 결과와 원자재 단가 표를 수록한다.",
             "부록 B: 현장 설문 응답 원문과 면담 메모를 옮긴다.",
@@ -1044,7 +880,6 @@ mod tests {
             .find(|m| m.relation == Relation::Contains)
             .expect("one member should join by contains");
         assert!(contains.containment.unwrap() >= 0.9);
-        // Jaccard is too low for near: this is what contains is for.
         assert!(contains.near_score.unwrap() < DEFAULT_NEAR_THRESHOLD);
     }
 
@@ -1111,9 +946,6 @@ mod tests {
 
     #[test]
     fn transitive_near_merges() {
-        // Long enough that a one-token edit stays above the near threshold:
-        // this test is about transitivity, not about a near-miss pair being
-        // rescued by containment.
         let a = paragraphs("버전", 40);
         let b = a.replace("1번째", "첫번째");
         let c = b.replace("10번째", "열th");
@@ -1125,9 +957,6 @@ mod tests {
 
     #[test]
     fn a_shared_fragment_does_not_chain_unrelated_documents() {
-        // A short quoted fragment is fully contained in every long document
-        // that carries it. Containment alone would union them all into one
-        // component; the Jaccard floor keeps them apart.
         let fragment = noise(50, 4);
         let docs = vec![
             doc("조각.txt", &fragment),
@@ -1160,9 +989,6 @@ mod tests {
 
     #[test]
     fn contains_found_even_when_lsh_misses() {
-        // A draft inside a much larger final: Jaccard is far below the
-        // near threshold, so LSH alone can miss the pair. The bottom-k
-        // sketch index must surface it as a containment candidate.
         let draft = paragraphs("초안", 10);
         let mut final_doc = draft.clone();
         for pool in 0..30 {
@@ -1234,13 +1060,9 @@ mod tests {
         let mut sizes: Vec<usize> = fams.iter().map(|f| f.members.len()).collect();
         sizes.sort();
         assert_eq!(sizes, vec![2, 2]);
-        // IDs are stable and unique.
         assert_ne!(fams[0].id, fams[1].id);
     }
 
-    /// Candidate pairs straight from their definition, quadratically:
-    /// LSH neighbours (stock gaoya index) plus pairs sharing a sketch value
-    /// held by at most `MAX_SKETCH_DF` documents, exact copies excluded.
     fn reference_candidates(docs: &[ScannedDoc], threshold: f64) -> Vec<(usize, usize)> {
         let comp: Vec<usize> = (0..docs.len()).filter(|&i| docs[i].comparable()).collect();
         let mut lsh = gaoya::minhash::MinHashIndex::new(LSH_BANDS, LSH_BAND_WIDTH, threshold);
@@ -1275,9 +1097,6 @@ mod tests {
         pairs.into_iter().collect()
     }
 
-    /// 70 siblings share one boilerplate (its sketch values are too common
-    /// to index), 12 share another (indexed), plus near copies, an exact
-    /// copy, a draft inside a final, and an empty document.
     fn mixed_corpus() -> Vec<ScannedDoc> {
         let mut docs = template_siblings(70, 30, 6);
         let other_boilerplate = noise(2, 30);
@@ -1311,7 +1130,6 @@ mod tests {
 
         let expected = reference_candidates(&docs, threshold);
         assert_eq!(streamed, expected);
-        // The fixture must exercise the frequency cap, not just pass it.
         let shared = docs[0]
             .sketch()
             .iter()

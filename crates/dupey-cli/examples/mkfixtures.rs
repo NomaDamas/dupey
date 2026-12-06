@@ -1,9 +1,3 @@
-//! Generate a real on-disk corpus with known families for e2e runs and
-//! benchmarks: `cargo run -p dupey --example mkfixtures -- OUT_DIR [N]`
-//!
-//! N (default 1) scales the filler document count for benchmarks; the
-//! named family fixtures are always written.
-
 use std::io::{Cursor, Write};
 use std::path::Path;
 
@@ -11,7 +5,6 @@ use image::codecs::jpeg::JpegEncoder;
 use image::imageops::{self, FilterType};
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 
-/// Seeded structured picture; different seeds are unrelated scenes.
 fn scene(seed: u64, w: u32, h: u32) -> RgbImage {
     let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     let mut next = move || {
@@ -171,10 +164,9 @@ fn write_hwp(path: &Path, paras: &[&str]) {
     for p in paras {
         put_record(67, 0, p);
     }
-    // A small table so e2e exercises nested (cell) paragraphs too.
-    put_record(75, 0, ""); // TABLE
+    put_record(75, 0, "");
     for cell in ["항목", "금액", "인건비", "1,200"] {
-        put_record(72, 1, ""); // LIST_HEADER
+        put_record(72, 1, "");
         put_record(67, 2, cell);
     }
     let mut header = vec![0u8; 256];
@@ -326,8 +318,6 @@ fn main() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
-    // Family 1: docx proposal, one-line edit, plus a resaved copy whose
-    // body is identical (extract must make it exact-equal to the original).
     let edited: Vec<String> = PROPOSAL
         .iter()
         .map(|p| p.replace("3,200만 원", "3,500만 원"))
@@ -352,7 +342,6 @@ fn main() {
         12,
     );
 
-    // Family 2: hwpx identical copies.
     write_hwpx(&dir.join("보고서.hwpx"), MINUTES, "2026-08-02T09:00:00Z");
     write_hwpx(
         &dir.join("보고서 사본.hwpx"),
@@ -360,7 +349,6 @@ fn main() {
         "2026-08-03T09:00:00Z",
     );
 
-    // Family 3: pdf one-line edit (ASCII text for the Type1 font).
     let v1 = [
         "Weekly sync notes",
         "Pilot starts Oct 20",
@@ -378,7 +366,6 @@ fn main() {
     write_pdf(&dir.join("minutes.pdf"), &v1, Some("D:20260803090000Z"));
     write_pdf(&dir.join("minutes_v2.pdf"), &v2, Some("D:20260806090000Z"));
 
-    // Family 4: txt contains (final = draft + appendix).
     let draft = paragraphs("초안", 10);
     let appendix = [
         "부록 A: 분기별 매출 측정 결과와 원자재 단가 표를 수록한다.",
@@ -391,12 +378,9 @@ fn main() {
     std::fs::write(dir.join("계획_초안.txt"), &draft).unwrap();
     std::fs::write(dir.join("계획_최종.txt"), format!("{draft}\n{appendix}")).unwrap();
 
-    // Same content, newline-only difference => exact equal.
     let crlf = draft.replace('\n', "\r\n");
     std::fs::write(dir.join("계획_초안_crlf.md"), &crlf).unwrap();
 
-    // Family 5: hwp (binary) one-line edit. Enough body for the
-    // 5-gram MinHash to stay above the near threshold.
     let hwp_v1 = [
         "하반기 운영 계획",
         "인력 충원은 개발 1명과 디자인 1명으로 진행한다.",
@@ -416,7 +400,6 @@ fn main() {
     write_hwp(&dir.join("운영계획.hwp"), &hwp_v1);
     write_hwp(&dir.join("운영계획_최종.hwp"), &hwp_v2);
 
-    // Family 6: pptx identical slides, different internal timestamps.
     let slides = [
         "분기 실적 발표",
         "매출 12억, 전분기 대비 8퍼센트 증가",
@@ -429,7 +412,6 @@ fn main() {
         "2026-08-02T09:00:00Z",
     );
 
-    // Family 7: xlsx one-cell edit.
     let strings = [
         "항목",
         "금액",
@@ -493,9 +475,6 @@ fn main() {
         "2026-08-04T09:00:00Z",
     );
 
-    // Image family: lossless re-save (exact pixels), a downscaled JPEG
-    // (near), an unrelated picture, and two solid-colour images (no detail:
-    // exact-only, so black and white never merge).
     let photo = scene(7, 640, 480);
     write_image(&dir.join("사진.png"), &photo, ImageFormat::Png);
     write_image(&dir.join("사진_복사본.bmp"), &photo, ImageFormat::Bmp);
@@ -513,19 +492,13 @@ fn main() {
         ImageFormat::Png,
     );
 
-    // Unrelated doc and a scanned-style PDF (no embedded text).
     std::fs::write(
         dir.join("메모.txt"),
         "오늘 점심은 김치찌개다. 산책을 하고 일찍 잔다.",
     )
     .unwrap();
-    std::fs::write(dir.join("scan.pdf"), b"%PDF-1.4\n").unwrap(); // broken/empty on purpose
+    std::fs::write(dir.join("scan.pdf"), b"%PDF-1.4\n").unwrap();
 
-    // Filler docs for benchmarks: unique per-doc tokens (no shared
-    // sentence templates), so random pairs share nothing and the scan
-    // time measured is extract + cluster candidate generation, not
-    // verifying thousands of template-twin pairs. Family behavior is
-    // covered by the named fixtures above.
     fn synth_doc(seed: usize) -> String {
         (0..8)
             .map(|k| {

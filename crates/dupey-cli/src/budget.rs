@@ -1,12 +1,5 @@
-//! Byte budget for the large-file extraction threads.
-//!
-//! Only the dedicated large-file threads block on it, never rayon workers,
-//! so an extractor that uses rayon internally cannot deadlock the scan.
-
 use std::sync::{Condvar, Mutex};
 
-/// Counting semaphore over estimated bytes. A single cost above the cap is
-/// still admitted, alone, so an oversized file never stalls the scan.
 pub struct MemoryBudget {
     cap: u64,
     used: Mutex<u64>,
@@ -27,7 +20,6 @@ impl MemoryBudget {
         }
     }
 
-    /// Block until `cost` fits under the cap, or nothing else is admitted.
     pub fn acquire(&self, cost: u64) -> BudgetPermit<'_> {
         let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
         while *used != 0 && used.saturating_add(cost) > self.cap {
@@ -57,7 +49,6 @@ mod tests {
     fn cost_above_cap_is_admitted_when_idle() {
         let budget = MemoryBudget::new(10);
         drop(budget.acquire(1_000));
-        // Still usable afterwards: the oversized cost was fully released.
         let _again = budget.acquire(10);
     }
 
