@@ -1,10 +1,3 @@
-//! Latest-candidate ranking by modified time only. Not a verdict.
-//!
-//! Per file, internal modified time (docx core.xml, hwpx content.hpf,
-//! PDF /ModDate) is preferred over that file's filesystem mtime, which
-//! downloads and unzips clobber. Filename tokens, containment, revision,
-//! and length do not score; those stay on the scan payload for the user.
-
 use std::path::PathBuf;
 
 use jiff::Timestamp;
@@ -26,17 +19,13 @@ pub struct RankedMember {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FamilyRanking {
     pub family_id: u32,
-    /// Ranked latest candidates, best first.
     pub ranked: Vec<RankedMember>,
-    /// Unique latest time → high; tied times → 0.5 coin flip.
     pub confidence: f64,
 }
 
-/// Per-member evidence collected during scan/extract.
 #[derive(Debug, Clone, Default)]
 pub struct MemberSignals {
     pub path: PathBuf,
-    /// In-file modified time (docx core.xml, hwpx content.hpf, PDF /ModDate).
     pub internal_modified: Option<Timestamp>,
     pub fs_mtime: Option<Timestamp>,
 }
@@ -45,7 +34,6 @@ fn effective_time(m: &MemberSignals) -> Option<Timestamp> {
     m.internal_modified.or(m.fs_mtime)
 }
 
-/// Rank a family's members by effective modified time, latest first.
 pub fn rank(family_id: u32, signals: &[MemberSignals]) -> FamilyRanking {
     let times: Vec<Option<Timestamp>> = signals.iter().map(effective_time).collect();
     let latest = times.iter().flatten().max().copied();
@@ -126,7 +114,6 @@ mod tests {
 
     #[test]
     fn internal_time_wins_over_fs_mtime() {
-        // a: older internal time, newer fs mtime. b: newer internal time.
         let mut a = member("a.docx");
         a.internal_modified = Some(ts("2026-08-01T09:00:00Z"));
         a.fs_mtime = Some(ts("2026-08-10T09:00:00Z"));

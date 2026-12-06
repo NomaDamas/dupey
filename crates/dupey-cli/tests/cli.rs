@@ -1,6 +1,3 @@
-//! Integration tests for the `dupey` binary against the public
-//! `scan DIR --json` contract.
-
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, UNIX_EPOCH};
@@ -132,7 +129,7 @@ fn report_hwp(date: &str, value: &str) -> Vec<u8> {
             .extend_from_slice(&(tag | (level << 10) | ((data.len() as u32) << 20)).to_le_bytes());
         section.extend_from_slice(data);
     };
-    record(66, 0, &[0; 22]); // PARA_HEADER, not divisible by four
+    record(66, 0, &[0; 22]);
     for text in [PROPOSAL, "일일 보고서"] {
         record(
             67,
@@ -143,7 +140,7 @@ fn report_hwp(date: &str, value: &str) -> Vec<u8> {
                 .collect::<Vec<_>>(),
         );
     }
-    record(75, 2, &[0; 22]); // table, with nested cell paragraphs
+    record(75, 2, &[0; 22]);
     for text in [date, value] {
         record(72, 2, &[0; 34]);
         record(66, 2, &[0; 22]);
@@ -305,7 +302,7 @@ fn malformed_hwp_is_reported_without_hashing_its_valid_prefix() {
     {
         let mut section = ole.open_stream("BodyText/Section0").unwrap();
         section.seek(SeekFrom::End(0)).unwrap();
-        section.write_all(&[0x43]).unwrap(); // incomplete next record
+        section.write_all(&[0x43]).unwrap();
     }
     std::fs::write(dir.join("broken.hwp"), ole.into_inner().into_inner()).unwrap();
     let out = dupey()
@@ -378,7 +375,6 @@ fn scan_json_contract_shape() {
     );
     let v = scan_json(&dir);
 
-    // Public contract keys.
     assert!(v["files"].is_array());
     assert!(v["families"].is_array());
     let file = &v["files"][0];
@@ -477,7 +473,6 @@ fn scan_finds_near_family_and_picks_newer_mtime() {
             ("무관.txt", "오늘 점심은 김치찌개다. 산책을 하고 일찍 잔다."),
         ],
     );
-    // Filename says 최종 is later; filesystem time says the opposite.
     set_mtime(&dir.join("제안서_최종.txt"), 1_700_000_000);
     set_mtime(&dir.join("제안서.txt"), 1_800_000_000);
     let v = scan_json(&dir);
@@ -512,8 +507,6 @@ fn scan_exact_duplicate_group() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Deterministic pseudo-text with no shared template vocabulary, mirroring
-/// the core fixture: different seeds share almost no character 5-grams.
 fn noise(seed: u64, lines: usize) -> String {
     const SYLLABLES: &[char] = &[
         '가', '나', '다', '라', '마', '바', '사', '아', '자', '차', '카', '타', '파', '하', '거',
@@ -533,8 +526,6 @@ fn noise(seed: u64, lines: usize) -> String {
     out
 }
 
-/// Two documents sharing one boilerplate block, differing only in a short
-/// unique body: the corporate-template shape from issue #3.
 fn template_siblings() -> Vec<(String, String)> {
     let boilerplate = noise(1, 93);
     (0..2)
@@ -562,8 +553,6 @@ fn scan_keeps_template_siblings_out_of_one_family() {
         "shared-template siblings must not merge at the default contains gate: {v}"
     );
 
-    // The same pair merges once contains is told to use the near threshold,
-    // which proves the gate is what kept them apart.
     let relaxed = scan_json_with(&dir, &["--contains-threshold", "0.90"]);
     assert_eq!(
         relaxed["families"].as_array().unwrap().len(),
@@ -603,7 +592,6 @@ fn scan_exposes_thresholds_and_join_evidence() {
     assert!(edge["containment"].as_f64().unwrap() >= 0.96, "{edge}");
     assert!(edge["jaccard"].as_f64().unwrap() < 0.90, "{edge}");
 
-    // Every member names the counterpart it actually matched.
     for member in family["members"].as_array().unwrap() {
         assert_eq!(member["relation"], "contains", "{member}");
         let joined = member["joined_with"].as_str().expect("joined_with is set");
@@ -829,9 +817,6 @@ fn scan_continues_after_problem_pdf() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A docx whose text is `text` and whose archive also declares `pad` bytes
-/// of an entry extraction never reads, so its size hint is large while its
-/// extraction stays cheap.
 fn padded_docx(text: &str, pad: usize) -> Vec<u8> {
     use std::io::Write;
     let paragraphs: String = text
@@ -860,8 +845,6 @@ fn padded_docx(text: &str, pad: usize) -> Vec<u8> {
 
 #[test]
 fn scan_merges_large_and_small_files_in_path_order() {
-    // Large files are extracted apart from small ones; results must land
-    // back on their own paths, in path order, and still pair across sizes.
     const LARGE: usize = 16 << 20;
     let (t1, t2, t3) = (noise(1, 40), noise(2, 40), noise(3, 40));
     let dir = fixture_dir("size-lanes", &[("f-small.txt", &noise(4, 40))]);

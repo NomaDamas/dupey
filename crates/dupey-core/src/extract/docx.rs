@@ -1,10 +1,3 @@
-//! docx extraction: word/document.xml paragraph text only.
-//!
-//! Drops docProps, rsIds, styles, settings. Deleted tracked changes live in
-//! `w:delText` and are excluded by construction (we only read `w:t`).
-//! Internal provenance comes from docProps/core.xml (dcterms:modified,
-//! cp:revision).
-
 use std::path::Path;
 
 use quick_xml::events::Event;
@@ -36,8 +29,6 @@ fn extract_err(path: &Path, e: impl std::fmt::Display) -> Error {
     }
 }
 
-/// Paragraph text from word/document.xml: concat `w:t` runs, one line per
-/// `w:p`. `w:delText`, `w:instrText`, headers/footers are not read.
 fn document_text(xml: &str) -> String {
     let mut reader = Reader::from_str(xml);
     let mut out = String::new();
@@ -75,7 +66,6 @@ fn document_text(xml: &str) -> String {
     out
 }
 
-/// dcterms:modified + cp:revision from docProps/core.xml.
 fn core_meta(xml: &str) -> DocMeta {
     let mut reader = Reader::from_str(xml);
     let mut meta = DocMeta::default();
@@ -114,7 +104,6 @@ pub(crate) mod tests {
     use super::*;
     use std::io::Write;
 
-    /// Build a minimal real docx (zip) with the given paragraphs.
     pub(crate) fn make_docx(paragraphs: &[&str], modified: &str, revision: u32) -> Vec<u8> {
         let runs: String = paragraphs
             .iter()
@@ -141,7 +130,6 @@ pub(crate) mod tests {
             zip.write_all(document.as_bytes()).unwrap();
             zip.start_file("docProps/core.xml", opts).unwrap();
             zip.write_all(core.as_bytes()).unwrap();
-            // Volatile noise a real docx carries; extract must ignore it.
             zip.start_file("docProps/app.xml", opts).unwrap();
             zip.write_all(b"<Properties><Application>dupey-test</Application></Properties>")
                 .unwrap();
@@ -188,7 +176,6 @@ pub(crate) mod tests {
 
     #[test]
     fn ignores_volatile_parts() {
-        // Same content, different app.xml noise and zip metadata => same text.
         let a = make_docx(&["same body"], "2026-08-01T09:00:00Z", 1);
         let b = make_docx(&["same body"], "2026-08-02T09:00:00Z", 9);
         let pa = write_tmp("dupey-docx-a.docx", &a);

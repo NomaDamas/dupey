@@ -84,7 +84,7 @@ fn hwp3_table_values_and_empty_cells_remain_distinct() {
         for cell in cells {
             payload.extend(list(text_para(cell)));
         }
-        payload.extend(list(Vec::new())); // Caption.
+        payload.extend(list(Vec::new()));
         document(para(object(10, info, payload), 4), false)
     };
     let a = extract(&table(&["100", "", "200"])).unwrap();
@@ -163,7 +163,7 @@ fn hwp3_outline_keeps_custom_bullets_and_decorations() {
     let outline = |bullet: u16, prefix: u16, suffix: u16| {
         let mut data = vec![0; 60];
         data[..2].copy_from_slice(&1u16.to_le_bytes());
-        data[2] = 128; // User-defined outline/bullet.
+        data[2] = 128;
         data[18..20].copy_from_slice(&bullet.to_le_bytes());
         data[32..34].copy_from_slice(&prefix.to_le_bytes());
         data[34..36].copy_from_slice(&suffix.to_le_bytes());

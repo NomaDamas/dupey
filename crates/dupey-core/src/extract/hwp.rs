@@ -1,13 +1,3 @@
-//! Binary HWP dispatch and HWP 5.x BodyText extraction.
-//!
-//! HWP 3.0 uses a flat binary stream; HWP 5.x uses CFB (OLE). FileHeader flags tell whether
-//! BodyText/SectionN streams are deflate-compressed (they almost always
-//! are). Records are 4-byte headers (tag id, level, size in bytes;
-//! size 0xFFF means an extended 4-byte size follows). Text lives in
-//! HWPTAG_PARA_TEXT (67) as UTF-16LE, with control characters standing
-//! in for tables, fields, and inline objects. Skip their binary payloads,
-//! while retaining displayed field values and nested paragraph text.
-
 use std::io::{Read, Seek};
 use std::path::Path;
 
@@ -93,8 +83,6 @@ pub(crate) fn extract_hwp(path: &Path) -> Result<CanonicalText> {
     })
 }
 
-/// \005HwpSummaryInformation: OLE property set. We read PIDSI_EDITTIME
-/// (10, VT_FILETIME) as the internal modified-time signal.
 fn summary_meta<F: Read + std::io::Seek>(path: &Path, ole: &mut cfb::CompoundFile<F>) -> DocMeta {
     let mut meta = DocMeta::default();
     let Ok(mut stream) = ole.open_stream("/\u{5}HwpSummaryInformation") else {
@@ -104,8 +92,6 @@ fn summary_meta<F: Read + std::io::Seek>(path: &Path, ole: &mut cfb::CompoundFil
     if stream.read_to_end(&mut buf).is_err() || buf.len() < 48 {
         return meta;
     }
-    // Header: byte order, version, system id, clsid, set count, fmtid,
-    // section offset. Minimal validation; a malformed stream yields None.
     if u16::from_le_bytes([buf[0], buf[1]]) != 0xFFFE {
         return meta;
     }
@@ -128,7 +114,6 @@ fn summary_meta<F: Read + std::io::Seek>(path: &Path, ole: &mut cfb::CompoundFil
         }
         let vt = u32::from_le_bytes(buf[value_off..value_off + 4].try_into().unwrap());
         if vt != 0x0040 {
-            // VT_FILETIME
             return meta;
         }
         let ft = u64::from_le_bytes(buf[value_off + 4..value_off + 12].try_into().unwrap());
@@ -139,10 +124,9 @@ fn summary_meta<F: Read + std::io::Seek>(path: &Path, ole: &mut cfb::CompoundFil
     meta
 }
 
-/// Windows FILETIME (100ns ticks since 1601-01-01 UTC) -> Timestamp.
 fn filetime_to_timestamp(ft: u64) -> Option<jiff::Timestamp> {
     const TICKS_PER_SEC: u64 = 10_000_000;
-    const EPOCH_OFFSET_SECS: i64 = 11_644_473_600; // 1601 -> 1970
+    const EPOCH_OFFSET_SECS: i64 = 11_644_473_600;
     let secs = (ft / TICKS_PER_SEC) as i64 - EPOCH_OFFSET_SECS;
     let nanos = ((ft % TICKS_PER_SEC) * 100) as i64;
     jiff::Timestamp::new(secs, nanos as i32).ok()
@@ -195,10 +179,6 @@ pub(super) fn inflate_raw(path: &Path, raw: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
-/// Walk section records; collect UTF-16LE text of HWPTAG_PARA_TEXT at
-/// any level (table cells are nested PARA_TEXT), dropping control
-/// placeholders. LIST_HEADER marks a new paragraph list (including table
-/// cells); paragraph nesting alone does not imply a new cell.
 fn section_text(body: &[u8]) -> std::result::Result<String, String> {
     let mut out = String::new();
     let mut pos = 0usize;
@@ -227,9 +207,6 @@ fn section_text(body: &[u8]) -> std::result::Result<String, String> {
             ));
         }
         if tag_id == 72 {
-            // HWPTAG_LIST_HEADER
-            // Emit every boundary immediately: empty cells can have a
-            // PARA_HEADER without any PARA_TEXT, including trailing cells.
             if out.ends_with('\n') {
                 out.pop();
             }
@@ -260,8 +237,6 @@ fn paragraph_text(data: &[u8]) -> std::result::Result<String, String> {
     let mut i = 0;
     while i < units.len() {
         let code = units[i];
-        // HWP 5 control table: inline and extended controls occupy eight
-        // UTF-16 units, including the opening and closing control codes.
         if matches!(code, 1..=9 | 11..=12 | 14..=23) {
             if units.len() - i < 8 || units[i + 7] != code {
                 return Err(format!(
@@ -278,8 +253,8 @@ fn paragraph_text(data: &[u8]) -> std::result::Result<String, String> {
             10 => text.push(b'\n' as u16),
             24 => text.push(b'-' as u16),
             30 | 31 => text.push(b' ' as u16),
-            0..=31 => {}          // paragraph end is supplied by section_text
-            _ => text.push(code), // preserve surrogate pairs and private-use glyphs
+            0..=31 => {}
+            _ => text.push(code),
         }
         i += 1;
     }
@@ -293,10 +268,8 @@ pub(crate) mod tests {
     use crate::extract::Format;
     use std::io::Write;
 
-    const BODYTEXT_PARA_TEXT: u16 = 67; // HWPTAG_PARA_TEXT
+    const BODYTEXT_PARA_TEXT: u16 = 67;
 
-    /// Build a raw (uncompressed) BodyText/Section0 stream with the given
-    /// paragraph texts, HWPTAG_PARA_TEXT records only.
     fn section_stream(paras: &[&str]) -> Vec<u8> {
         let mut out = Vec::new();
         for p in paras {
@@ -352,8 +325,6 @@ pub(crate) mod tests {
 
     #[test]
     fn byte_sized_records_without_padding() {
-        // Literal record headers: tag 67, level 1, sizes 2 and 4 BYTES.
-        // Independent of put_record, to avoid teaching fixtures a parser bug.
         let body = vec![
             0x43, 0x04, 0x20, 0x00, b'A', 0, 0x43, 0x04, 0x40, 0x00, b'B', 0, b'C', 0,
         ];
@@ -377,7 +348,6 @@ pub(crate) mod tests {
             .iter()
             .enumerate()
             {
-                // Non-text records precede the body, as in real HWP files.
                 let mut section = Vec::new();
                 put_record(&mut section, 66, 0, &[0; 22]);
                 section.extend(section_stream_with_table(
@@ -409,7 +379,6 @@ pub(crate) mod tests {
     #[test]
     fn controls_skip_payload_but_keep_field_values_and_separators() {
         let mut units = Vec::new();
-        // Field payload is binary and may contain printable values or surrogates.
         units.extend([3, 0x4141, 0x4242, 0xD800, 5, 6, 7, 3]);
         units.extend("2026-09-15".encode_utf16());
         units.extend([4, 0, 0, 0, 0, 0, 0, 4]);
@@ -437,12 +406,12 @@ pub(crate) mod tests {
     #[test]
     fn malformed_records_never_return_a_partial_body() {
         let tails = [
-            vec![0x43],                      // incomplete record header
-            vec![0x43, 0, 0xF0, 0xFF],       // missing extended size
-            vec![0x43, 0, 0xA0, 0, 0x41, 0], // short payload
-            vec![0x43, 0, 0x10, 0, 0x41],    // odd UTF-16 byte length
-            vec![0x43, 0, 0x20, 0, 0, 0xD8], // unpaired surrogate
-            vec![0x43, 0, 0x20, 0, 3, 0],    // truncated field control
+            vec![0x43],
+            vec![0x43, 0, 0xF0, 0xFF],
+            vec![0x43, 0, 0xA0, 0, 0x41, 0],
+            vec![0x43, 0, 0x10, 0, 0x41],
+            vec![0x43, 0, 0x20, 0, 0, 0xD8],
+            vec![0x43, 0, 0x20, 0, 3, 0],
         ];
         for (i, tail) in tails.into_iter().enumerate() {
             let mut body = section_stream(&["공통 머리말"]);
@@ -456,8 +425,6 @@ pub(crate) mod tests {
 
     #[test]
     fn truncated_deflate_never_returns_a_partial_body() {
-        // A non-final stored DEFLATE block contains a whole valid paragraph.
-        // Without a final block, returning it would hash an incomplete file.
         let body = section_stream(&["공통 머리말"]);
         let len = body.len() as u16;
         let mut raw = vec![0];
@@ -466,7 +433,7 @@ pub(crate) mod tests {
         raw.extend_from_slice(&body);
         assert!(inflate_raw(Path::new("truncated.hwp"), &raw).is_err());
         assert!(inflate_raw(Path::new("empty.hwp"), &[]).is_err());
-        raw.extend_from_slice(&[1, 0, 0, 255, 255]); // final empty stored block
+        raw.extend_from_slice(&[1, 0, 0, 255, 255]);
         assert_eq!(inflate_raw(Path::new("complete.hwp"), &raw).unwrap(), body);
     }
 
@@ -481,7 +448,6 @@ pub(crate) mod tests {
             for cell in cells {
                 put_record(&mut body, 72, 2, &[0; 34]);
                 put_record(&mut body, 66, 2, &[0; 22]);
-                // Empty cells need not carry a PARA_TEXT record.
                 if !cell.is_empty() {
                     let data: Vec<_> = cell.encode_utf16().flat_map(u16::to_le_bytes).collect();
                     put_record(&mut body, 67, 3, &data);
@@ -537,36 +503,30 @@ pub(crate) mod tests {
         }
     }
 
-    /// OLE property set stream with a single VT_FILETIME property.
     fn property_set(prop_id: u32, filetime: u64) -> Vec<u8> {
         let mut out = Vec::new();
-        // byte order + version + system id + clsid
         out.extend_from_slice(&0xFFFEu16.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&0x0A20u32.to_le_bytes());
         out.extend_from_slice(&[0u8; 16]);
-        out.extend_from_slice(&1u32.to_le_bytes()); // num property sets
-        out.extend_from_slice(&[0u8; 16]); // FMTID0
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&[0u8; 16]);
         let section_offset = 48u32;
         out.extend_from_slice(&section_offset.to_le_bytes());
-        // section; offsets inside it are relative to the section start
-        let props_start = 8u32; // section size + prop count
-        let value_offset = props_start + 8; // after one id/offset entry
-        let section_size = value_offset + 12; // VT_FILETIME: type + u64 + pad
+        let props_start = 8u32;
+        let value_offset = props_start + 8;
+        let section_size = value_offset + 12;
         out.extend_from_slice(&section_size.to_le_bytes());
-        out.extend_from_slice(&1u32.to_le_bytes()); // prop count
+        out.extend_from_slice(&1u32.to_le_bytes());
         out.extend_from_slice(&prop_id.to_le_bytes());
         out.extend_from_slice(&value_offset.to_le_bytes());
-        out.extend_from_slice(&0x0040u32.to_le_bytes()); // VT_FILETIME
+        out.extend_from_slice(&0x0040u32.to_le_bytes());
         out.extend_from_slice(&filetime.to_le_bytes());
         out
     }
 
-    /// 2026-08-01T09:00:00Z as a Windows FILETIME (100ns since 1601).
     const FILETIME_2026_08_01: u64 = 0x01DD_2194_21FB_A800;
 
-    /// Minimal real HWP 5.x file: CFB container with a FileHeader whose
-    /// flags say BodyText sections are stored uncompressed.
     pub(crate) fn make_hwp(paras: &[&str]) -> Vec<u8> {
         make_hwp_with_summary(paras, None)
     }
@@ -601,8 +561,8 @@ pub(crate) mod tests {
         let section = section_stream(paras);
         let mut header = vec![0u8; 256];
         header[0..32].copy_from_slice(b"HWP Document File\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
-        header[32..36].copy_from_slice(&0x00050100u32.to_le_bytes()); // 5.1.0.0
-        header[36..40].copy_from_slice(&0u32.to_le_bytes()); // flags: none
+        header[32..36].copy_from_slice(&0x00050100u32.to_le_bytes());
+        header[36..40].copy_from_slice(&0u32.to_le_bytes());
         let cursor = std::io::Cursor::new(Vec::new());
         let mut ole = cfb::CompoundFile::create(cursor).unwrap();
         {
@@ -668,8 +628,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// Section stream with a table: TABLE record followed by cell
-    /// LIST_HEADER/PARA_TEXT chains at deeper levels.
     fn section_stream_with_table(before: &str, cells: &[&str], after: &str) -> Vec<u8> {
         const TABLE: u16 = 75;
         const LIST_HEADER: u16 = 72;
@@ -717,7 +675,6 @@ pub(crate) mod tests {
             );
         }
         assert!(got.text.contains("이상."), "{:?}", got.text);
-        // Cells are tab-separated like xlsx rows.
         assert!(
             got.text.contains("인건비\t1,200\t서버비\t340"),
             "cells should be tab-separated: {:?}",

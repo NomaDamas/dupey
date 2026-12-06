@@ -1,6 +1,3 @@
-//! Image fingerprinting against real encoded files: every case writes
-//! actual PNG/JPEG/BMP bytes and decodes them back through the public API.
-
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
@@ -19,7 +16,6 @@ fn tmp(name: &str) -> PathBuf {
     dir.join(format!("{}-{name}", std::process::id()))
 }
 
-/// Deterministic pseudo-random bytes, so fixtures never differ between runs.
 struct Lcg(u64);
 impl Lcg {
     fn next(&mut self) -> u32 {
@@ -31,8 +27,6 @@ impl Lcg {
     }
 }
 
-/// A photo-like scene: smooth colour field plus seeded blobs, rectangles and
-/// a little sensor noise. Different seeds give structurally unrelated images.
 fn scene(seed: u64, w: u32, h: u32) -> RgbImage {
     let mut rng = Lcg(seed ^ 0x9E37_79B9_7F4A_7C15);
     let (fx, fy) = (1.0 + (rng.next() % 5) as f32, 1.0 + (rng.next() % 5) as f32);
@@ -234,12 +228,11 @@ fn unrelated_scenes_are_far_apart() {
     }
 }
 
-/// JPEG with an EXIF Orientation tag spliced in after SOI.
 fn with_orientation(jpeg: &[u8], orientation: u8) -> Vec<u8> {
     let mut exif = b"Exif\0\0MM\0\x2a\0\0\0\x08".to_vec();
-    exif.extend_from_slice(&[0, 1]); // one IFD entry
+    exif.extend_from_slice(&[0, 1]);
     exif.extend_from_slice(&[0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, orientation, 0, 0]);
-    exif.extend_from_slice(&[0, 0, 0, 0]); // no next IFD
+    exif.extend_from_slice(&[0, 0, 0, 0]);
     let mut out = vec![0xFF, 0xD8, 0xFF, 0xE1];
     out.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
     out.extend_from_slice(&exif);
@@ -249,14 +242,12 @@ fn with_orientation(jpeg: &[u8], orientation: u8) -> Vec<u8> {
 
 #[test]
 fn exif_orientation_is_applied_before_hashing() {
-    // Asymmetric on purpose: a quarter turn changes the hash a lot.
     let upright = scene(7, 320, 200);
-    let stored_sideways = imageops::rotate270(&upright); // 200 x 320 on disk
+    let stored_sideways = imageops::rotate270(&upright);
     let mut sideways_jpeg = Vec::new();
     JpegEncoder::new_with_quality(Cursor::new(&mut sideways_jpeg), 92)
         .encode_image(&stored_sideways)
         .unwrap();
-    // Orientation 6: display by rotating 90 degrees clockwise.
     let tagged = tmp("tagged.jpg");
     std::fs::write(&tagged, with_orientation(&sideways_jpeg, 6)).unwrap();
     let plain = tmp("plain.jpg");
@@ -301,7 +292,6 @@ fn flat_images_have_no_perceptual_hash_but_still_match_exactly() {
 
 #[test]
 fn transparent_pixels_composite_over_white() {
-    // Same visible picture; the hidden RGB under alpha = 0 differs.
     let mut a = RgbaImage::from_pixel(128, 128, Rgba([255, 0, 0, 0]));
     let mut b = RgbaImage::from_pixel(128, 128, Rgba([0, 0, 255, 0]));
     for y in 20..80 {
@@ -427,15 +417,13 @@ fn crc32(data: &[u8]) -> u32 {
 
 #[test]
 fn decompression_bomb_headers_are_refused_before_decoding() {
-    // A real 1x1 PNG whose IHDR claims 60000 x 60000 (10.8 GB as RGB8):
-    // a few dozen bytes on disk, enormous if a decoder believed it.
     let real = save(
         &DynamicImage::ImageRgb8(scene(12, 8, 8)),
         "bomb-src.png",
         ImageFormat::Png,
     );
     let mut bytes = std::fs::read(real).unwrap();
-    let ihdr = 8 + 8; // signature + chunk length/type
+    let ihdr = 8 + 8;
     bytes[ihdr..ihdr + 4].copy_from_slice(&60_000u32.to_be_bytes());
     bytes[ihdr + 4..ihdr + 8].copy_from_slice(&60_000u32.to_be_bytes());
     let crc = crc32(&bytes[ihdr - 4..ihdr + 13]);
@@ -447,13 +435,6 @@ fn decompression_bomb_headers_are_refused_before_decoding() {
     assert!(decode_cost(&path) > 1 << 30, "header cost still readable");
 }
 
-// ---- AVIF -----------------------------------------------------------------
-//
-// Fixtures in tests/fixtures/avif were encoded by libheif's `heif-enc` (an
-// encoder independent of the decoder under test) from `scene.png`, a 192x128
-// asymmetric picture. `orientN.avif` hold the scene pre-rotated so that the
-// EXIF orientation N written by libheif as irot/imir displays it upright.
-
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/avif")
@@ -464,15 +445,12 @@ fn fixture(name: &str) -> PathBuf {
 fn avif_extension_is_an_image_format_and_heic_is_not() {
     assert_eq!(Format::from_path(Path::new("a.avif")), Some(Format::Avif));
     assert!(Format::Avif.is_image());
-    // HEVC carries patents: HEIC/HEIF stay unsupported.
     assert_eq!(Format::from_path(Path::new("a.heic")), None);
     assert_eq!(Format::from_path(Path::new("a.heif")), None);
 }
 
 #[test]
 fn lossless_identity_matrix_avif_is_refused_instead_of_misdecoded() {
-    // The decoder reads identity-matrix (GBR) planes as BT.601: colours come
-    // out wrong, so the file is reported as an error.
     let err = fingerprint(&fixture("scene_lossless.avif"))
         .unwrap_err()
         .to_string();
@@ -540,7 +518,6 @@ fn damaged_avif_is_an_error_not_a_panic() {
     }
     let corrupt = tmp("corrupt.avif");
     std::fs::write(&corrupt, flipped).unwrap();
-    // Damaged AV1 data may decode to garbage or fail; it must not panic.
     let _ = fingerprint(&corrupt);
     let garbage = tmp("garbage.avif");
     std::fs::write(&garbage, b"not an avif at all").unwrap();
@@ -549,8 +526,6 @@ fn damaged_avif_is_an_error_not_a_panic() {
 
 #[test]
 fn hevc_heif_is_not_decoded_even_when_named_avif() {
-    // Same container, brand rewritten to `heic`: this build has no HEVC
-    // decoder and must say so instead of guessing.
     let mut bytes = std::fs::read(fixture("scene_q60.avif")).unwrap();
     let ftyp = bytes.windows(4).position(|w| w == b"ftyp").unwrap();
     bytes[ftyp + 4..ftyp + 8].copy_from_slice(b"heic");
@@ -574,8 +549,6 @@ fn avif_decode_cost_comes_from_the_header() {
 
 #[test]
 fn dim_sixteen_bit_images_keep_their_structure() {
-    // A 16-bit image that uses only the bottom 1.5% of the range (a dim
-    // HDR/10-bit decode): squeezed into 8 bits it would have 4 levels left.
     let base = scene(30, 256, 192);
     let dim = image::ImageBuffer::<Rgb<u16>, Vec<u16>>::from_fn(256, 192, |x, y| {
         Rgb(base.get_pixel(x, y).0.map(|c| u16::from(c) * 4))
@@ -596,8 +569,6 @@ fn dim_sixteen_bit_images_keep_their_structure() {
 
 #[test]
 fn svt_av1_encoded_avif_of_simple_content_matches_its_source() {
-    // Only simple content: the decoder is known to mis-decode some photos
-    // from SVT-AV1 streams (see the README), so this does not claim more.
     for name in ["scene_10bit.avif", "scene_svt8.avif"] {
         let sim = hash_of(&fixture("scene.png")).similarity(hash_of(&fixture(name)));
         assert!(sim >= DEFAULT_IMAGE_THRESHOLD, "{name}: {sim:.3}");
@@ -606,11 +577,6 @@ fn svt_av1_encoded_avif_of_simple_content_matches_its_source() {
 
 #[test]
 fn avif_that_crashes_the_decoder_is_an_error_not_a_panic() {
-    // A real 9 KB ImageMagick/libheif-written screenshot. On aarch64 the
-    // decoder indexes out of bounds in its NEON loop-restoration code; one
-    // such file must not take down a whole scan. Other CPUs run different
-    // SIMD code and decode it fine, so only the call returning is required
-    // there.
     let result = fingerprint(&fixture("decoder_panic.avif"));
     if cfg!(target_arch = "aarch64") {
         let err = result.expect_err("the aarch64 decoder is known to crash on this file");
@@ -622,9 +588,6 @@ fn avif_that_crashes_the_decoder_is_an_error_not_a_panic() {
 
 #[test]
 fn avif_decoding_does_not_depend_on_the_callers_stack_size() {
-    // Windows gives the main thread 1 MiB (macOS/Linux: 8 MiB) and the AV1
-    // decoder's frames are large, so `fingerprint`/`compare` called from
-    // `main` overflowed there. Decoding must bring its own stack.
     let path = fixture("scene_q60.avif");
     let result = std::thread::Builder::new()
         .stack_size(256 * 1024)
@@ -637,9 +600,6 @@ fn avif_decoding_does_not_depend_on_the_callers_stack_size() {
 
 #[test]
 fn avif_errors_are_one_line_without_build_machine_paths() {
-    // The decoder's Debug output carries a multi-line `at <file>:<line>`
-    // trace naming the machine that built it. Error text goes into JSON and
-    // line-oriented tools: keep it to the cause.
     let mut damaged = std::fs::read(fixture("scene_q60.avif")).unwrap();
     damaged.truncate(damaged.len() / 2);
     let truncated = tmp("one-line.avif");

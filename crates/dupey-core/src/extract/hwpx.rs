@@ -1,9 +1,3 @@
-//! hwpx extraction: Contents/section*.xml body text only.
-//!
-//! OWPML text lives in `hp:t` inside `hp:p` runs. View metadata
-//! (META-INF, settings, preview images) is ignored. Internal provenance
-//! comes from Contents/content.hpf OPF metadata (dc:date).
-
 use std::path::Path;
 
 use quick_xml::events::Event;
@@ -52,7 +46,6 @@ fn extract_err(path: &Path, e: impl std::fmt::Display) -> Error {
     }
 }
 
-/// Body text of one section: concat `hp:t`, one line per `hp:p`.
 fn section_text(xml: &str) -> String {
     let mut reader = Reader::from_str(xml);
     let mut out = String::new();
@@ -90,7 +83,6 @@ fn section_text(xml: &str) -> String {
     out
 }
 
-/// dc:date from Contents/content.hpf OPF metadata.
 fn hpf_meta(xml: &str) -> DocMeta {
     let mut reader = Reader::from_str(xml);
     let mut meta = DocMeta::default();
@@ -119,7 +111,6 @@ mod tests {
     use crate::extract::Format;
     use std::io::Write;
 
-    /// Build a minimal real hwpx (zip) with one section of paragraphs.
     fn make_hwpx(paragraphs: &[&str], date: &str) -> Vec<u8> {
         let runs: String = paragraphs
             .iter()
@@ -148,7 +139,6 @@ mod tests {
             zip.write_all(hpf.as_bytes()).unwrap();
             zip.start_file("Contents/section0.xml", opts).unwrap();
             zip.write_all(section.as_bytes()).unwrap();
-            // View metadata; extract must ignore it.
             zip.start_file("META-INF/container.xml", opts).unwrap();
             zip.write_all(b"<container/>").unwrap();
             zip.finish().unwrap();

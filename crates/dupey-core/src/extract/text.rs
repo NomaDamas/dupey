@@ -1,15 +1,8 @@
-//! Plain text / Markdown extraction: UTF-8 or BOM-marked UTF-16, newline
-//! normalization.
-
 use std::path::Path;
 
 use super::{normalize_newlines, CanonicalText, DocMeta, Format};
 use crate::error::{Error, Result};
 
-/// UTF-8, or UTF-16 announced by a byte-order mark (what Notepad's "Unicode"
-/// save and many Windows tools write). A UTF-8 BOM is dropped: it is not
-/// content, and a copy saved with one is still the same document. Anything
-/// else that is not UTF-8 is refused rather than guessed.
 fn decode(bytes: Vec<u8>) -> Option<String> {
     match bytes.as_slice() {
         [0xFF, 0xFE, rest @ ..] => decode_utf16(rest, u16::from_le_bytes),
@@ -76,7 +69,6 @@ mod tests {
 
     #[test]
     fn utf16_files_with_a_bom_are_decoded() {
-        // Notepad's "Unicode" save and many Windows tools write UTF-16 + BOM.
         let text = "제안서 v2\r\n한국어 문서 😀\r\n";
         for (name, bytes) in [
             ("le.txt", utf16(text, true, true)),
@@ -106,8 +98,6 @@ mod tests {
 
     #[test]
     fn utf16_without_a_bom_is_not_guessed() {
-        // Korean text as BOM-less UTF-16LE is not valid UTF-8. With no BOM
-        // the encoding is unknowable, so it stays an error instead of a guess.
         let bytes = utf16("한국어 문서", true, false);
         assert!(extract_utf8(&write("nobom.txt", &bytes), Format::Txt).is_err());
     }
@@ -115,9 +105,9 @@ mod tests {
     #[test]
     fn broken_utf16_is_an_error() {
         let mut bytes = utf16("ok", true, true);
-        bytes.extend([0x00, 0xD8]); // a lone high surrogate
+        bytes.extend([0x00, 0xD8]);
         assert!(extract_utf8(&write("lone.txt", &bytes), Format::Txt).is_err());
-        let odd = [&[0xFF, 0xFE][..], &[0x41, 0x00, 0x42]].concat(); // odd byte count
+        let odd = [&[0xFF, 0xFE][..], &[0x41, 0x00, 0x42]].concat();
         assert!(extract_utf8(&write("odd.txt", &odd), Format::Txt).is_err());
     }
 

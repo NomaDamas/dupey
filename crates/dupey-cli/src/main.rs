@@ -111,9 +111,6 @@ fn image_fingerprint(path: &Path) -> Result<ImageFingerprint> {
     visual::fingerprint(path).with_context(|| format!("decode {}", path.display()))
 }
 
-/// Refuse to read a file whose content lives in the cloud: opening it would
-/// download it. `scan` skips these; naming one directly is an explicit ask,
-/// so it gets an explicit error instead of a silent transfer.
 fn refuse_placeholder(path: &Path) -> Result<()> {
     if std::fs::metadata(path).is_ok_and(|m| skip::is_cloud_placeholder(path, &m)) {
         anyhow::bail!(
@@ -161,8 +158,6 @@ fn fingerprint(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Empty extraction proves no content equality; use the same original-byte
-/// fallback as scan instead of comparing two hashes of the empty string.
 fn comparison_hash(canon: &CanonicalText) -> Result<String> {
     if canon.text.trim().is_empty() {
         let bytes =
@@ -183,7 +178,6 @@ fn compare_images(a: &Path, b: &Path) -> Result<()> {
             println!("hamming\t{}", ha.distance(hb));
             println!("similarity\t{:.4}", ha.similarity(hb));
         }
-        // No detail to hash: only exact pixels can match.
         _ => {
             println!("hamming\t-");
             println!("similarity\t0.0000");
@@ -233,18 +227,13 @@ fn compare(a: &Path, b: &Path) -> Result<()> {
     Ok(())
 }
 
-// ---------- scan: the public contract ----------
-
 #[derive(Serialize)]
 struct FileEntry<'a> {
     path: String,
     format: Format,
     content_hash: String,
-    /// MinHash signature (128-wide), only emitted when `--include-fuzzy` is set.
-    /// Borrowed from the clustered document instead of kept twice.
     #[serde(skip_serializing_if = "Option::is_none")]
     fuzzy: Option<&'a [u64]>,
-    /// 128-bit perceptual hash (32 hex digits) of an image with detail.
     #[serde(skip_serializing_if = "Option::is_none")]
     image_hash: Option<String>,
     signals: FileSignals,
@@ -252,9 +241,7 @@ struct FileEntry<'a> {
 
 #[derive(Serialize)]
 struct FileSignals {
-    /// Characters of extracted text; null for images.
     chars: Option<usize>,
-    /// Pixel dimensions after EXIF orientation (images only).
     #[serde(skip_serializing_if = "Option::is_none")]
     width: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -270,27 +257,18 @@ struct ErrorEntry {
     error: String,
 }
 
-/// Why `scan` did not read a file it found.
 #[derive(Serialize)]
 struct SkippedEntry {
     path: String,
-    /// `cloud_placeholder`: the bytes live on a cloud service, and reading
-    /// the file would download them.
-    /// `cloud_placeholder_folder`: the folder's listing is not on this device
-    /// (macOS), and listing it would fetch it. Its files are not counted.
     reason: &'static str,
 }
 
 #[derive(Serialize)]
 struct FamilyOut {
     id: u32,
-    /// `mixed` when members joined by different relations: the family label
-    /// is never collapsed into whichever relation wins a priority list.
     relation: dupey_core::FamilyLabel,
     files: Vec<String>,
     members: Vec<dupey_core::FamilyMember>,
-    /// Every verified pair behind this family, so a caller can see which
-    /// comparison produced the merge instead of trusting the label.
     edges: Vec<dupey_core::FamilyEdge>,
     pick: PickOut,
 }
@@ -305,25 +283,16 @@ struct PickOut {
 #[derive(Serialize)]
 struct ScanOut<'a> {
     dir: String,
-    /// Jaccard threshold for `near`.
     threshold: f64,
-    /// Containment threshold for `contains`.
     contains_threshold: f64,
-    /// Jaccard floor for `contains`.
     contains_min_jaccard: f64,
-    /// Perceptual similarity threshold for `near` images.
     image_threshold: f64,
     files: Vec<FileEntry<'a>>,
     families: Vec<FamilyOut>,
     errors: Vec<ErrorEntry>,
-    /// Files and folders found but deliberately not read (cloud
-    /// placeholders). Not errors: nothing went wrong, and nothing was
-    /// downloaded.
     skipped: Vec<SkippedEntry>,
 }
 
-/// Everything the scan keeps per file after extraction. The extracted text
-/// itself is dropped as soon as its hashes and shingles exist.
 struct DocInfo {
     path: PathBuf,
     format: Format,
@@ -348,11 +317,8 @@ enum Content {
     Image(ImageFingerprint),
 }
 
-/// Why one file could not be prepared.
 enum PrepareError {
-    /// The file itself: reported in `errors[]` while the scan goes on.
     File(dupey_core::Error),
-    /// The temporary shingle store: the whole scan fails.
     Store(std::io::Error),
 }
 
@@ -362,20 +328,10 @@ impl From<dupey_core::Error> for PrepareError {
     }
 }
 
-/// Files whose extracted text may exceed this many bytes (the file size, or
-/// the declared uncompressed size for ZIP formats) leave the rayon pool for
-/// a few dedicated threads under a byte budget. Extract + hash transients
-/// (text copies, MinHash input hashes) run to ~12x the text size, so several
-/// such files in flight at once dominate peak memory.
 const LARGE_FILE_BYTES: u64 = 8 << 20;
-/// Estimated transient bytes per byte of size hint.
 const TRANSIENT_BYTES_PER_HINT_BYTE: u64 = 12;
-/// Estimated transient bytes above which a file leaves the rayon pool.
 const LARGE_TRANSIENT_BYTES: u64 = LARGE_FILE_BYTES * TRANSIENT_BYTES_PER_HINT_BYTE;
 
-/// Estimated transient bytes preparing `path` will need, without reading its
-/// content: a multiple of the text size for documents, the decoded pixel
-/// buffers (from the image header) for images.
 fn transient_estimate(path: &Path) -> u64 {
     if is_image(path) {
         visual::decode_cost(path)
@@ -383,15 +339,9 @@ fn transient_estimate(path: &Path) -> u64 {
         extract_size_hint(path).saturating_mul(TRANSIENT_BYTES_PER_HINT_BYTE)
     }
 }
-/// Dedicated threads for large files.
 const LARGE_FILE_THREADS: usize = 4;
-/// Estimated transient bytes the large-file threads may have in flight. A
-/// file estimated above it runs alone.
 const LARGE_FILE_BUDGET: u64 = 1 << 30;
 
-/// Extract, hash, and fingerprint one file. The extracted text is dropped
-/// before returning; only hashes, metadata, and the shingle prefix stay in
-/// memory, the rest of the shingle set goes to `store`.
 fn prepare(path: &Path, store: &Arc<ShingleStore>) -> Result<PreparedScan, PrepareError> {
     let fs_mtime = fs_mtime(path);
     if let Some(format) = Format::from_path(path).filter(|f| f.is_image()) {
@@ -421,7 +371,6 @@ fn prepare(path: &Path, store: &Arc<ShingleStore>) -> Result<PreparedScan, Prepa
     let sig = near_sig(&canon.text);
     let shingles = Shingles::stored(shingles(&canon.text), store).map_err(PrepareError::Store)?;
     let chars = canon.text.chars().count();
-    // Whitespace-only text has no shingles and nothing to compare fuzzily.
     let has_text = !shingles.is_empty();
     Ok(PreparedScan {
         info: DocInfo {
@@ -450,11 +399,6 @@ fn fs_mtime(path: &Path) -> Option<jiff::Timestamp> {
         .and_then(|d| jiff::Timestamp::from_duration(d).ok())
 }
 
-/// Prepare every path, keeping results in `paths` order. Small files run on
-/// the rayon pool; large ones are handed, as they are found, to dedicated
-/// threads that only start one when its estimated transient fits the
-/// budget. Rayon workers never block, so extractors that use rayon
-/// internally cannot deadlock.
 fn prepare_all(
     paths: &[PathBuf],
     store: &Arc<ShingleStore>,
@@ -493,8 +437,6 @@ fn prepare_all(
                 }
             })
             .collect();
-        // Every sender is dropped once the pass above ends, so the large-file
-        // threads drain the channel and stop.
         for thread in large_threads {
             let done = thread
                 .join()
@@ -522,8 +464,6 @@ fn scan(
     anyhow::ensure!(dir.exists(), "scan path does not exist: {}", dir.display());
 
     let t0 = std::time::Instant::now();
-    // File rows are completed with their fuzzy signature once `docs` stops
-    // growing; the index says which document a row's signature comes from.
     let mut file_rows: Vec<(FileEntry<'static>, Option<usize>)> = Vec::new();
     let mut docs: Vec<ScannedDoc> = Vec::new();
     let mut images: Vec<ScannedImage> = Vec::new();
@@ -539,9 +479,6 @@ fn scan(
         if skip::should_skip_dir(e.file_name(), e.file_type().is_dir(), e.depth(), &skip) {
             return false;
         }
-        // Listing a folder whose listing is still in the cloud makes the
-        // provider fetch it, which can take minutes. Its files would all be
-        // skipped as placeholders anyway.
         if skip::is_cloud_placeholder_dir(e) {
             skipped_dirs.push(SkippedEntry {
                 path: e.path().display().to_string(),
@@ -553,9 +490,6 @@ fn scan(
     }) {
         let entry = match entry {
             Ok(entry) => entry,
-            // A folder or entry that cannot be read (permission denied, a
-            // vanished file, a link loop). Dropping it silently would make a
-            // whole subtree look duplicate-free, so it is reported.
             Err(e) => {
                 walk_errors.push(ErrorEntry {
                     path: e
@@ -570,8 +504,6 @@ fn scan(
             && !skip::should_skip_file(entry.file_name())
             && Format::from_path(entry.path()).is_some_and(|f| !images_only || f.is_image())
         {
-            // `entry.metadata()` is the directory entry's own lstat: it never
-            // opens the file, so asking is free even for a placeholder.
             if entry
                 .metadata()
                 .is_ok_and(|m| skip::is_cloud_placeholder(entry.path(), &m))
@@ -591,10 +523,6 @@ fn scan(
     walk_errors.sort_by(|a, b| a.path.cmp(&b.path));
     errors.extend(walk_errors);
 
-    // Extract + hash + signature is the scan bottleneck; it is pure I/O
-    // and CPU per file, so it parallelizes cleanly. Order is preserved.
-    // Shingle sets past their in-memory prefix go to a temporary file the
-    // OS deletes when the scan ends; clustering reads them back on demand.
     let store = Arc::new(ShingleStore::temp().context("creating the temporary shingle store")?);
     let results = prepare_all(&paths, &store);
     for (path, result) in paths.iter().zip(results) {
@@ -678,8 +606,6 @@ fn scan(
     if std::env::var_os("DUPEY_TIMING").is_some() {
         eprintln!("cluster: {:?}", t_cluster.elapsed());
     }
-    // Images cluster in their own space (perceptual hash, never text), and
-    // their family ids continue after the document families.
     let t_images = std::time::Instant::now();
     let image_families = cluster_images(&images, image_threshold);
     if std::env::var_os("DUPEY_TIMING").is_some() {
@@ -757,8 +683,6 @@ fn scan(
     };
 
     if json {
-        // Stream compact JSON straight to stdout so large folder scans stay
-        // small and never need to exist as one buffered string.
         let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
         serde_json::to_writer(&mut stdout, &out)?;
         writeln!(stdout)?;

@@ -1,29 +1,12 @@
-//! Shingle sets that can live on disk.
-//!
-//! Clustering needs a document's full shingle set only for candidate pairs
-//! that survive exact length and prefix bounds
-//! ([`crate::near::shared_upper_bound`]). Everything else is decided from
-//! the set's length and a sorted prefix, so the prefix stays in memory while
-//! the rest of the set can sit in an anonymous temporary file.
-
 use std::borrow::Cow;
 use std::fs::File;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-/// Hash values below this bound -- an eighth of the `u64` range, so about
-/// an eighth of every set -- always stay in memory.
 pub(crate) const RESIDENT_BELOW: u64 = 1 << 61;
-/// At least this many smallest values stay in memory: the bottom-k sketch
-/// that candidate generation reads for every document.
 pub(crate) const MIN_PREFIX: usize = crate::family::SKETCH_K;
 
-/// Append-only home for the on-disk part of shingle sets.
-///
-/// Backed by an anonymous temporary file that the operating system removes
-/// once the store is dropped or the process exits. Writes and reads are
-/// positional, so any number of threads can use one store at once.
 #[derive(Debug)]
 pub struct ShingleStore {
     file: File,
@@ -31,7 +14,6 @@ pub struct ShingleStore {
 }
 
 impl ShingleStore {
-    /// A store in the system temporary directory (`TMPDIR` on Unix).
     pub fn temp() -> io::Result<Self> {
         Ok(Self {
             file: tempfile::tempfile()?,
@@ -39,7 +21,6 @@ impl ShingleStore {
         })
     }
 
-    /// Bytes appended so far.
     pub fn bytes_written(&self) -> u64 {
         self.end.load(Ordering::Relaxed)
     }
@@ -66,11 +47,6 @@ impl ShingleStore {
     }
 }
 
-/// One document's sorted, deduplicated shingle hashes.
-///
-/// The smallest values ([`Shingles::prefix`]) are always in memory. The
-/// rest is either in memory too ([`Shingles::resident`]) or in a
-/// [`ShingleStore`] ([`Shingles::stored`]) and read back on demand.
 #[derive(Debug, Clone)]
 pub struct Shingles(Repr);
 
@@ -89,14 +65,11 @@ enum Repr {
 }
 
 impl Shingles {
-    /// Keep the whole set in memory.
     pub fn resident(values: Vec<u64>) -> Self {
         let prefix_len = prefix_len(&values);
         Self(Repr::Resident { values, prefix_len })
     }
 
-    /// Keep the prefix in memory and append the rest to `store`. A set that
-    /// is entirely prefix stays resident and writes nothing.
     pub fn stored(mut values: Vec<u64>, store: &Arc<ShingleStore>) -> io::Result<Self> {
         let prefix_len = prefix_len(&values);
         if prefix_len == values.len() {
@@ -125,8 +98,6 @@ impl Shingles {
         self.len() == 0
     }
 
-    /// The smallest values: at least `min(len, SKETCH_K)` of them plus every
-    /// value below an eighth of the hash range. Always in memory.
     pub fn prefix(&self) -> &[u64] {
         match &self.0 {
             Repr::Resident { values, prefix_len } => &values[..*prefix_len],
@@ -134,7 +105,6 @@ impl Shingles {
         }
     }
 
-    /// The full sorted set, read back from the store when not resident.
     pub fn load(&self) -> io::Result<Cow<'_, [u64]>> {
         match &self.0 {
             Repr::Resident { values, .. } => Ok(Cow::Borrowed(values)),
@@ -244,10 +214,8 @@ mod tests {
             let prefix = shingles.prefix();
             assert_eq!(prefix, &values[..prefix.len()]);
             assert!(prefix.len() >= MIN_PREFIX);
-            // Every value in the resident range is in the prefix.
             let resident = values.iter().filter(|&&h| h < RESIDENT_BELOW).count();
             assert_eq!(prefix.len(), resident.max(MIN_PREFIX));
-            // Roughly an eighth of uniformly spread hashes stay resident.
             assert!(prefix.len() < values.len() / 4, "{}", prefix.len());
         }
     }

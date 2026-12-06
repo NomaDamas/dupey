@@ -3,31 +3,13 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use gaoya::minhash::{compute_minhash_similarity, MinHasher, MinHasher64V1};
 use gaoya::text::whitespace_split;
 
-/// Number of MinHash permutations (signature length).
 pub const NUM_PERM: usize = 128;
 
-/// Character n-gram size used to shingle canonical text.
 pub const CHAR_NGRAM: usize = 5;
 
-/// Default Jaccard threshold for treating two docs as one family.
 pub const DEFAULT_NEAR_THRESHOLD: f64 = 0.90;
-/// Default containment threshold for the "draft inside final" relation.
-///
-/// Containment divides by the smaller document, so the same number is a far
-/// weaker bar than Jaccard: a shared corporate template can occupy 90% of a
-/// short document without the two being versions of each other. Contains
-/// therefore gets its own, stricter gate, sized for the plain-addition case
-/// (draft kept verbatim, appendix added) that this relation exists to catch.
 pub const DEFAULT_CONTAINS_THRESHOLD: f64 = 0.96;
-/// Default Jaccard floor a `contains` pair must also clear.
-///
-/// Containment ignores everything outside the smaller document, so without a
-/// floor a short fragment is "contained" in every long document that quotes
-/// it, and those fragments chain unrelated files into one component. At 0.4
-/// the container can still be roughly 2.5x the contained document, which
-/// covers draft-plus-appendix while excluding fragment-scale matches.
 pub const DEFAULT_CONTAINS_MIN_JACCARD: f64 = 0.40;
-/// MinHash estimate required before paying for exact shingle Jaccard.
 pub const MINHASH_CANDIDATE_THRESHOLD: f64 = 0.80;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,7 +23,6 @@ impl NearSignature {
     }
 }
 
-/// Build a 128-wide MinHash over character 5-grams of canonical text.
 pub fn near_sig(text: &str) -> NearSignature {
     let hasher = MinHasher64V1::new(NUM_PERM);
     let normalized = normalize_for_ngrams(text);
@@ -53,23 +34,13 @@ pub fn score(a: &NearSignature, b: &NearSignature) -> f64 {
     a.jaccard(b)
 }
 
-/// Sorted, deduped hashed character n-grams. Used for containment
-/// checks ("A contains B") that a Jaccard estimate cannot express.
-/// Sorted vectors make containment a merge intersect, which stays cheap
-/// even on template-heavy corpora with many candidate pairs.
 pub fn shingles(text: &str) -> Vec<u64> {
-    /// Compact the buffer once it holds this many hashes, so a huge,
-    /// repetitive document never materialises one hash per n-gram.
     const COMPACT_AT: usize = 1 << 22;
     let normalized = normalize_for_ngrams(text);
     let mut grams = char_ngrams(&normalized, CHAR_NGRAM);
-    // Sized up front: growing by doubling leaves a trail of freed large
-    // blocks that the system allocator may keep cached for the whole scan.
     let mut v: Vec<u64> = Vec::with_capacity(grams.len().min(COMPACT_AT));
     let mut compact_at = COMPACT_AT;
     while let Some(g) = grams.next() {
-        // DefaultHasher is deterministic across calls; RandomState is
-        // not, and would make cross-document comparison meaningless.
         let mut h = DefaultHasher::new();
         g.hash(&mut h);
         v.push(h.finish());
@@ -83,13 +54,10 @@ pub fn shingles(text: &str) -> Vec<u64> {
     }
     v.sort_unstable();
     v.dedup();
-    // Dedup keeps the pre-dedup capacity; every document's shingles stay
-    // resident until clustering ends, so release the slack.
     v.shrink_to_fit();
     v
 }
 
-/// Exact Jaccard similarity for sorted, deduplicated shingle hashes.
 pub fn exact_jaccard(a: &[u64], b: &[u64]) -> f64 {
     if a.is_empty() && b.is_empty() {
         return 1.0;
@@ -114,45 +82,28 @@ pub fn exact_jaccard(a: &[u64], b: &[u64]) -> f64 {
     shared as f64 / union as f64
 }
 
-/// |A ∩ B| / |B|: how much of B lives inside A.
 pub fn containment(a: &[u64], b: &[u64]) -> f64 {
     containment_at_least(a, b, 0.0)
 }
 
-/// Every overlap metric for one document pair, from a single merge intersect.
-///
-/// Jaccard and both containment directions share one numerator, so computing
-/// them together costs the same as computing any one of them.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Overlap {
     pub shared: usize,
     pub jaccard: f64,
-    /// |A ∩ B| / |B|: how much of B lives inside A.
     pub b_in_a: f64,
-    /// |A ∩ B| / |A|: how much of A lives inside B.
     pub a_in_b: f64,
 }
 
 impl Overlap {
-    /// The stronger containment direction.
     pub fn max_containment(&self) -> f64 {
         self.b_in_a.max(self.a_in_b)
     }
 }
 
-/// Compute Jaccard and both containment directions for sorted, deduplicated
-/// shingle hashes in one pass.
 pub fn overlap(a: &[u64], b: &[u64]) -> Overlap {
     overlap_at_least(a, b, 0).expect("a zero floor is always reachable")
 }
 
-/// [`overlap`] that abandons the intersect once `min_shared` is provably out
-/// of reach.
-///
-/// The remaining shingles on either side cap how much overlap is still
-/// possible, so a pair that cannot clear the caller's floor is dropped
-/// without scanning the rest of either vector. The test is exact: nothing
-/// that could have reached `min_shared` is discarded.
 pub fn overlap_at_least(a: &[u64], b: &[u64], min_shared: usize) -> Option<Overlap> {
     let mut shared = 0usize;
     let (mut i, mut j) = (0usize, 0usize);
@@ -193,14 +144,6 @@ pub fn overlap_at_least(a: &[u64], b: &[u64], min_shared: usize) -> Option<Overl
     })
 }
 
-/// Exact upper bound on `|A ∩ B|` from sorted prefixes of both sets.
-///
-/// `a_prefix` holds the smallest values of a set of `a_len` values, and
-/// likewise for `b`. Up to the smaller of the two prefix maxima both sets
-/// are fully known, so their overlap there is counted exactly; past it at
-/// most the smaller remainder can still match. The result is never below
-/// the true overlap, and equals it when both prefixes are complete, so a
-/// pair whose bound misses a floor is rejected without its full sets.
 pub fn shared_upper_bound(a_prefix: &[u64], a_len: usize, b_prefix: &[u64], b_len: usize) -> usize {
     let (Some(&a_max), Some(&b_max)) = (a_prefix.last(), b_prefix.last()) else {
         return a_len.min(b_len);
@@ -212,9 +155,6 @@ pub fn shared_upper_bound(a_prefix: &[u64], a_len: usize, b_prefix: &[u64], b_le
     shared + (a_len - a_known).min(b_len - b_known)
 }
 
-/// Merge-intersect containment with early exit once `threshold` becomes
-/// reachable or unreachable. containment(a, b) >= threshold ?
-/// Returns the exact containment; callers compare against the threshold.
 pub fn containment_at_least(a: &[u64], b: &[u64], threshold: f64) -> f64 {
     if b.is_empty() {
         return 0.0;
@@ -235,15 +175,13 @@ pub fn containment_at_least(a: &[u64], b: &[u64], threshold: f64) -> f64 {
         if threshold > 0.0 {
             let remaining = b.len() - j;
             if shared + remaining < needed {
-                return 0.0; // unreachable
+                return 0.0;
             }
         }
     }
     shared as f64 / b.len() as f64
 }
 
-/// Lowercase, split on ASCII punctuation/whitespace, rejoin with single
-/// spaces. Built in one pass without an intermediate token vector.
 fn normalize_for_ngrams(text: &str) -> String {
     let lower = text.to_lowercase();
     let mut out = String::with_capacity(lower.len());
@@ -256,9 +194,6 @@ fn normalize_for_ngrams(text: &str) -> String {
     out
 }
 
-/// Sliding windows of `n` chars over `s` as borrowed slices (a single
-/// shorter window when `s` has fewer than `n` chars, none when empty).
-/// The window count is known up front, so collecting allocates once.
 fn char_ngrams(s: &str, n: usize) -> CharNgrams<'_> {
     let windows = match s.chars().count() {
         0 => 0,
@@ -282,8 +217,6 @@ fn char_ngrams(s: &str, n: usize) -> CharNgrams<'_> {
 struct CharNgrams<'a> {
     s: &'a str,
     tail: std::str::CharIndices<'a>,
-    /// Positioned `n` chars ahead of `tail`; its next byte offset is the
-    /// end of the current window.
     head: std::str::CharIndices<'a>,
     remaining: usize,
 }
@@ -351,8 +284,6 @@ mod tests {
 
     #[test]
     fn ngram_windows_report_their_exact_count() {
-        // Exact sizes let the MinHash and shingle buffers be allocated once
-        // instead of grown by doubling.
         for s in [
             "",
             "ab",
@@ -386,7 +317,6 @@ mod tests {
 
     #[test]
     fn shingles_dedup_survives_compaction() {
-        // Longer than the compaction threshold with heavy repetition.
         let text = "abcdefgh ".repeat(700_000);
         let a = shingles(&text);
         let b = shingles(&"abcdefgh ".repeat(10));
@@ -409,8 +339,6 @@ mod tests {
         assert_eq!(exact_jaccard(&[1], &[]), 0.0);
     }
 
-    /// Deterministic sorted, deduplicated set: `shared` values common to
-    /// every seed plus `own` values unique to `seed`.
     fn hash_set(seed: u64, shared: usize, own: usize) -> Vec<u64> {
         let mix = |x: u64| {
             let mut h = DefaultHasher::new();
@@ -449,15 +377,12 @@ mod tests {
                     assert!(bound <= a.len().min(b.len()));
                 }
             }
-            // Complete prefixes leave nothing unknown: the bound is exact.
             assert_eq!(shared_upper_bound(&a, a.len(), &b, b.len()), exact);
         }
     }
 
     #[test]
     fn shared_upper_bound_rejects_pairs_that_differ_early() {
-        // Equal sizes, disjoint content: a quarter of each set already
-        // proves at most three quarters can still be shared.
         let a = hash_set(1, 0, 4_000);
         let b = hash_set(2, 0, 4_000);
         let bound = shared_upper_bound(&a[..1_000], a.len(), &b[..1_000], b.len());
