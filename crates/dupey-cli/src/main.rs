@@ -16,7 +16,7 @@ use dupey_core::{
     NearSignature, ScannedDoc, ShingleStore, Shingles, DEFAULT_CONTAINS_MIN_JACCARD,
     DEFAULT_CONTAINS_THRESHOLD, DEFAULT_NEAR_THRESHOLD,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Parser)]
 #[command(
@@ -71,6 +71,19 @@ enum Command {
         #[arg(long)]
         include_fuzzy: bool,
     },
+    ScanMirrors {
+        manifest: PathBuf,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = DEFAULT_NEAR_THRESHOLD)]
+        threshold: f64,
+        #[arg(long, default_value_t = DEFAULT_CONTAINS_THRESHOLD)]
+        contains_threshold: f64,
+        #[arg(long, default_value_t = DEFAULT_CONTAINS_MIN_JACCARD)]
+        contains_min_jaccard: f64,
+        #[arg(long)]
+        include_fuzzy: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -98,6 +111,23 @@ fn main() -> Result<()> {
             image_threshold,
             images_only,
             &exclude_dir,
+            include_fuzzy,
+        ),
+        Command::ScanMirrors {
+            manifest,
+            json,
+            threshold,
+            contains_threshold,
+            contains_min_jaccard,
+            include_fuzzy,
+        } => scan_mirrors(
+            &manifest,
+            json,
+            ClusterConfig {
+                near_threshold: threshold,
+                contains_threshold,
+                contains_min_jaccard,
+            },
             include_fuzzy,
         ),
     }
@@ -464,10 +494,6 @@ fn scan(
     anyhow::ensure!(dir.exists(), "scan path does not exist: {}", dir.display());
 
     let t0 = std::time::Instant::now();
-    let mut file_rows: Vec<(FileEntry<'static>, Option<usize>)> = Vec::new();
-    let mut docs: Vec<ScannedDoc> = Vec::new();
-    let mut images: Vec<ScannedImage> = Vec::new();
-    let mut metas: Vec<(DocInfo, Option<jiff::Timestamp>)> = Vec::new();
     let mut errors: Vec<ErrorEntry> = Vec::new();
 
     let skip = skip::skip_set(extra_exclude);
@@ -525,7 +551,192 @@ fn scan(
 
     let store = Arc::new(ShingleStore::temp().context("creating the temporary shingle store")?);
     let results = prepare_all(&paths, &store);
-    for (path, result) in paths.iter().zip(results) {
+    let mut prepared_rows = Vec::with_capacity(paths.len());
+    for (path, result) in paths.into_iter().zip(results) {
+        prepared_rows.push((path, result));
+    }
+    emit_scan(
+        dir.display().to_string(),
+        prepared_rows,
+        errors,
+        skipped,
+        t0,
+        json,
+        config,
+        image_threshold,
+        include_fuzzy,
+    )
+}
+
+#[derive(Deserialize)]
+struct MirrorManifest {
+    #[serde(default)]
+    dir: String,
+    entries: Vec<MirrorManifestEntry>,
+}
+
+#[derive(Deserialize)]
+struct MirrorManifestEntry {
+    source_path: PathBuf,
+    #[serde(default)]
+    text_path: Option<PathBuf>,
+    #[serde(default)]
+    mtime_ns: Option<i128>,
+    #[serde(default)]
+    byte_hash: Option<String>,
+}
+
+fn strip_frontmatter(raw: &str) -> &str {
+    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let rest = if let Some(after) = trimmed.strip_prefix("---\n") {
+        after
+    } else if let Some(after) = trimmed.strip_prefix("---\r\n") {
+        after
+    } else {
+        return trimmed;
+    };
+    if let Some(idx) = rest.find("\n---") {
+        let after_marker = &rest[idx + 4..];
+        if let Some(after_nl) = after_marker.strip_prefix('\n') {
+            return after_nl;
+        }
+        if let Some(after_crlf) = after_marker.strip_prefix("\r\n") {
+            return after_crlf;
+        }
+        if after_marker.is_empty() {
+            return "";
+        }
+    }
+    trimmed
+}
+
+fn normalize_mirror_text(raw: &str) -> String {
+    let body = strip_frontmatter(raw);
+    if body.contains('\r') {
+        body.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        body.to_owned()
+    }
+}
+
+fn mtime_from_ns(mtime_ns: Option<i128>, source_path: &Path) -> Option<jiff::Timestamp> {
+    mtime_ns
+        .and_then(|ns| jiff::Timestamp::from_nanosecond(ns).ok())
+        .or_else(|| fs_mtime(source_path))
+}
+
+fn prepare_mirror(
+    entry: &MirrorManifestEntry,
+    store: &Arc<ShingleStore>,
+) -> Result<PreparedScan, PrepareError> {
+    let fs_mtime = mtime_from_ns(entry.mtime_ns, &entry.source_path);
+    let format = Format::from_path(&entry.source_path)
+        .filter(|f| !f.is_image())
+        .unwrap_or(Format::Txt);
+    let text = match &entry.text_path {
+        Some(text_path) => {
+            let raw =
+                std::fs::read_to_string(text_path).map_err(|source| dupey_core::Error::Io {
+                    path: text_path.clone(),
+                    source,
+                })?;
+            normalize_mirror_text(&raw)
+        }
+        None => String::new(),
+    };
+    let byte_hash = if text.trim().is_empty() {
+        if let Some(hash) = &entry.byte_hash {
+            Some(hash.clone())
+        } else {
+            Some(byte_hash_hex(&std::fs::read(&entry.source_path).map_err(
+                |source| dupey_core::Error::Io {
+                    path: entry.source_path.clone(),
+                    source,
+                },
+            )?))
+        }
+    } else {
+        None
+    };
+    let exact_hash = exact_hash_hex(&text);
+    let sig = near_sig(&text);
+    let shingles = Shingles::stored(shingles(&text), store).map_err(PrepareError::Store)?;
+    let chars = text.chars().count();
+    let has_text = !shingles.is_empty();
+    Ok(PreparedScan {
+        info: DocInfo {
+            path: entry.source_path.clone(),
+            format,
+            meta: DocMeta::default(),
+        },
+        fs_mtime,
+        content: Content::Text {
+            exact_hash,
+            byte_hash,
+            has_text,
+            sig,
+            shingles,
+            chars,
+        },
+    })
+}
+
+fn scan_mirrors(
+    manifest_path: &Path,
+    json: bool,
+    config: ClusterConfig,
+    include_fuzzy: bool,
+) -> Result<()> {
+    use rayon::prelude::*;
+    let t0 = std::time::Instant::now();
+    let raw = std::fs::read_to_string(manifest_path)
+        .with_context(|| format!("reading mirror manifest {}", manifest_path.display()))?;
+    let mut manifest: MirrorManifest = serde_json::from_str(&raw)
+        .with_context(|| format!("parsing mirror manifest {}", manifest_path.display()))?;
+    manifest
+        .entries
+        .sort_by(|a, b| a.source_path.cmp(&b.source_path));
+    let store = Arc::new(ShingleStore::temp().context("creating the temporary shingle store")?);
+    let prepared: Vec<(PathBuf, Result<PreparedScan, PrepareError>)> = manifest
+        .entries
+        .par_iter()
+        .map(|entry| (entry.source_path.clone(), prepare_mirror(entry, &store)))
+        .collect();
+    let dir = if manifest.dir.is_empty() {
+        manifest_path.display().to_string()
+    } else {
+        manifest.dir
+    };
+    emit_scan(
+        dir,
+        prepared,
+        Vec::new(),
+        Vec::new(),
+        t0,
+        json,
+        config,
+        DEFAULT_IMAGE_THRESHOLD,
+        include_fuzzy,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_scan(
+    dir: String,
+    prepared: Vec<(PathBuf, Result<PreparedScan, PrepareError>)>,
+    mut errors: Vec<ErrorEntry>,
+    skipped: Vec<SkippedEntry>,
+    t0: std::time::Instant,
+    json: bool,
+    config: ClusterConfig,
+    image_threshold: f64,
+    include_fuzzy: bool,
+) -> Result<()> {
+    let mut file_rows: Vec<(FileEntry<'static>, Option<usize>)> = Vec::new();
+    let mut docs: Vec<ScannedDoc> = Vec::new();
+    let mut images: Vec<ScannedImage> = Vec::new();
+    let mut metas: Vec<(DocInfo, Option<jiff::Timestamp>)> = Vec::new();
+    for (path, result) in prepared {
         match result {
             Ok(PreparedScan {
                 info,
@@ -671,7 +882,7 @@ fn scan(
         .collect();
 
     let out = ScanOut {
-        dir: dir.display().to_string(),
+        dir,
         threshold: config.near_threshold,
         contains_threshold: config.contains_threshold,
         contains_min_jaccard: config.contains_min_jaccard,
