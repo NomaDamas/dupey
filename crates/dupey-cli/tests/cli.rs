@@ -913,3 +913,89 @@ fn scan_merges_large_and_small_files_in_path_order() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn scan_mirrors_clusters_pre_parsed_documents_without_re_extracting_sources() {
+    let dir = fixture_dir("scan-mirrors", &[]);
+    let mirrors = dir.join("mirrors");
+    std::fs::create_dir_all(&mirrors).unwrap();
+    let src_v1 = dir.join("proposal_v1.pdf");
+    let src_v2 = dir.join("proposal_v2.pdf");
+    let src_copy = dir.join("proposal_copy.docx");
+    let src_other = dir.join("notes.pages");
+    let src_empty_a = dir.join("empty_a.bin");
+    let src_empty_b = dir.join("empty_b.bin");
+    std::fs::write(&src_v1, b"not-a-real-pdf-v1").unwrap();
+    std::fs::write(&src_v2, b"not-a-real-pdf-v2").unwrap();
+    std::fs::write(&src_copy, b"not-a-real-docx").unwrap();
+    std::fs::write(&src_other, b"not-a-real-pages").unwrap();
+    std::fs::write(&src_empty_a, b"identical-raw-bytes").unwrap();
+    std::fs::write(&src_empty_b, b"identical-raw-bytes").unwrap();
+
+    let mirror_v1 = mirrors.join("v1.md");
+    let mirror_v2 = mirrors.join("v2.md");
+    let mirror_other = mirrors.join("other.md");
+    let edited = PROPOSAL.replace("3,200만 원", "3,500만 원");
+    std::fs::write(&mirror_v1, format!("---\nsource: v1\n---\n{PROPOSAL}")).unwrap();
+    std::fs::write(&mirror_v2, format!("---\nsource: v2\n---\n{edited}")).unwrap();
+    std::fs::write(&mirror_other, "---\nsource: other\n---\n완전히 다른 메모 문서입니다.\n").unwrap();
+
+    let manifest_path = dir.join("manifest.json");
+    let manifest = serde_json::json!({
+        "dir": dir.display().to_string(),
+        "entries": [
+            { "source_path": src_v1, "text_path": mirror_v1, "mtime_ns": 1_700_000_000_000_000_000_i64 },
+            { "source_path": src_copy, "text_path": mirror_v1, "mtime_ns": 1_700_000_001_000_000_000_i64 },
+            { "source_path": src_v2, "text_path": mirror_v2, "mtime_ns": 1_700_000_002_000_000_000_i64 },
+            { "source_path": src_other, "text_path": mirror_other, "mtime_ns": 1_700_000_003_000_000_000_i64 },
+            { "source_path": src_empty_a, "text_path": null },
+            { "source_path": src_empty_b, "text_path": null }
+        ]
+    });
+    std::fs::write(&manifest_path, serde_json::to_string(&manifest).unwrap()).unwrap();
+
+    let out = dupey()
+        .args(["scan-mirrors", manifest_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "scan-mirrors failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["files"].as_array().unwrap().len(), 6);
+    assert!(v["errors"].as_array().unwrap().is_empty());
+    let families = v["families"].as_array().unwrap();
+    assert_eq!(families.len(), 2, "{v}");
+    let mut grouped: Vec<Vec<String>> = families
+        .iter()
+        .map(|f| {
+            let mut names: Vec<String> = f["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| {
+                    p.as_str()
+                        .unwrap()
+                        .replace('\\', "/")
+                        .rsplit('/')
+                        .next()
+                        .unwrap()
+                        .to_string()
+                })
+                .collect();
+            names.sort();
+            names
+        })
+        .collect();
+    grouped.sort();
+    assert_eq!(
+        grouped,
+        vec![
+            vec!["empty_a.bin", "empty_b.bin"],
+            vec!["proposal_copy.docx", "proposal_v1.pdf", "proposal_v2.pdf"],
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
