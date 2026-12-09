@@ -938,7 +938,11 @@ fn scan_mirrors_clusters_pre_parsed_documents_without_re_extracting_sources() {
     let edited = PROPOSAL.replace("3,200만 원", "3,500만 원");
     std::fs::write(&mirror_v1, format!("---\nsource: v1\n---\n{PROPOSAL}")).unwrap();
     std::fs::write(&mirror_v2, format!("---\nsource: v2\n---\n{edited}")).unwrap();
-    std::fs::write(&mirror_other, "---\nsource: other\n---\n완전히 다른 메모 문서입니다.\n").unwrap();
+    std::fs::write(
+        &mirror_other,
+        "---\nsource: other\n---\n완전히 다른 메모 문서입니다.\n",
+    )
+    .unwrap();
 
     let manifest_path = dir.join("manifest.json");
     let manifest = serde_json::json!({

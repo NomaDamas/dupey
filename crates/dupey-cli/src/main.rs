@@ -635,10 +635,11 @@ fn prepare_mirror(
         .unwrap_or(Format::Txt);
     let text = match &entry.text_path {
         Some(text_path) => {
-            let raw = std::fs::read_to_string(text_path).map_err(|source| dupey_core::Error::Io {
-                path: text_path.clone(),
-                source,
-            })?;
+            let raw =
+                std::fs::read_to_string(text_path).map_err(|source| dupey_core::Error::Io {
+                    path: text_path.clone(),
+                    source,
+                })?;
             normalize_mirror_text(&raw)
         }
         None => String::new(),
@@ -647,14 +648,12 @@ fn prepare_mirror(
         if let Some(hash) = &entry.byte_hash {
             Some(hash.clone())
         } else {
-            Some(
-                byte_hash_hex(&std::fs::read(&entry.source_path).map_err(|source| {
-                    dupey_core::Error::Io {
-                        path: entry.source_path.clone(),
-                        source,
-                    }
-                })?),
-            )
+            Some(byte_hash_hex(&std::fs::read(&entry.source_path).map_err(
+                |source| dupey_core::Error::Io {
+                    path: entry.source_path.clone(),
+                    source,
+                },
+            )?))
         }
     } else {
         None
