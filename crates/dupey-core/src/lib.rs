@@ -8,16 +8,17 @@ pub mod store;
 pub mod visual;
 
 pub use error::{Error, Result};
-pub use exact::{byte_hash, byte_hash_hex, exact_hash, exact_hash_hex};
+pub use exact::{byte_hash, byte_hash_file, byte_hash_hex, exact_hash, exact_hash_hex};
 pub use extract::{extract, extract_size_hint, CanonicalText, DocMeta, Format};
 pub use family::{
     cluster, cluster_with_config, ClusterConfig, Family, FamilyEdge, FamilyLabel, FamilyMember,
     Relation, ScannedDoc,
 };
 pub use near::{
-    containment, containment_at_least, exact_jaccard, near_sig, overlap, overlap_at_least, score,
-    shared_upper_bound, shingles, NearSignature, Overlap, DEFAULT_CONTAINS_MIN_JACCARD,
-    DEFAULT_CONTAINS_THRESHOLD, DEFAULT_NEAR_THRESHOLD, MINHASH_CANDIDATE_THRESHOLD, NUM_PERM,
+    containment, containment_at_least, exact_jaccard, near_sig, near_sig_and_shingles, overlap,
+    overlap_at_least, score, shared_upper_bound, shingles, NearSignature, Overlap,
+    DEFAULT_CONTAINS_MIN_JACCARD, DEFAULT_CONTAINS_THRESHOLD, DEFAULT_NEAR_THRESHOLD,
+    MINHASH_CANDIDATE_THRESHOLD, NUM_PERM,
 };
 pub use rank::{rank, FamilyRanking, MemberSignals, RankSignal, RankedMember};
 pub use store::{ShingleStore, Shingles};

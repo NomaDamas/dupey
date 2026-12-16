@@ -11,10 +11,10 @@ use dupey_core::visual::{
     self, cluster_images, ImageFingerprint, ScannedImage, DEFAULT_IMAGE_THRESHOLD,
 };
 use dupey_core::{
-    byte_hash_hex, cluster_with_config, containment, exact_hash_hex, extract, extract_size_hint,
-    near_sig, rank, shingles, CanonicalText, ClusterConfig, DocMeta, Format, MemberSignals,
-    NearSignature, ScannedDoc, ShingleStore, Shingles, DEFAULT_CONTAINS_MIN_JACCARD,
-    DEFAULT_CONTAINS_THRESHOLD, DEFAULT_NEAR_THRESHOLD,
+    byte_hash_file, cluster_with_config, containment, exact_hash_hex, extract, extract_size_hint,
+    near_sig, near_sig_and_shingles, rank, CanonicalText, ClusterConfig, DocMeta, Format,
+    MemberSignals, NearSignature, ScannedDoc, ShingleStore, Shingles,
+    DEFAULT_CONTAINS_MIN_JACCARD, DEFAULT_CONTAINS_THRESHOLD, DEFAULT_NEAR_THRESHOLD,
 };
 use serde::{Deserialize, Serialize};
 
@@ -66,10 +66,12 @@ enum Command {
         /// Merged with builtins: node_modules, .git, .jikji, target, dist, build, ...
         #[arg(long = "exclude-dir", value_name = "NAME", action = clap::ArgAction::Append)]
         exclude_dir: Vec<String>,
-        /// Include each document's 128-wide MinHash signature (`fuzzy`) in `--json`
-        /// output. Omitted by default to keep large scans compact.
         #[arg(long)]
         include_fuzzy: bool,
+        #[arg(long)]
+        threads: Option<usize>,
+        #[arg(long)]
+        memory_budget_mb: Option<u64>,
     },
     ScanMirrors {
         manifest: PathBuf,
@@ -83,6 +85,10 @@ enum Command {
         contains_min_jaccard: f64,
         #[arg(long)]
         include_fuzzy: bool,
+        #[arg(long)]
+        threads: Option<usize>,
+        #[arg(long)]
+        memory_budget_mb: Option<u64>,
     },
 }
 
@@ -100,6 +106,8 @@ fn main() -> Result<()> {
             images_only,
             exclude_dir,
             include_fuzzy,
+            threads,
+            memory_budget_mb,
         } => scan(
             &dir,
             json,
@@ -112,6 +120,8 @@ fn main() -> Result<()> {
             images_only,
             &exclude_dir,
             include_fuzzy,
+            threads,
+            memory_budget_mb,
         ),
         Command::ScanMirrors {
             manifest,
@@ -120,6 +130,8 @@ fn main() -> Result<()> {
             contains_threshold,
             contains_min_jaccard,
             include_fuzzy,
+            threads,
+            memory_budget_mb,
         } => scan_mirrors(
             &manifest,
             json,
@@ -129,6 +141,8 @@ fn main() -> Result<()> {
                 contains_min_jaccard,
             },
             include_fuzzy,
+            threads,
+            memory_budget_mb,
         ),
     }
 }
@@ -190,9 +204,7 @@ fn fingerprint(path: &Path) -> Result<()> {
 
 fn comparison_hash(canon: &CanonicalText) -> Result<String> {
     if canon.text.trim().is_empty() {
-        let bytes =
-            std::fs::read(&canon.path).with_context(|| format!("read {}", canon.path.display()))?;
-        Ok(byte_hash_hex(&bytes))
+        byte_hash_file(&canon.path).with_context(|| format!("read {}", canon.path.display()))
     } else {
         Ok(exact_hash_hex(&canon.text))
     }
@@ -358,19 +370,69 @@ impl From<dupey_core::Error> for PrepareError {
     }
 }
 
-const LARGE_FILE_BYTES: u64 = 8 << 20;
 const TRANSIENT_BYTES_PER_HINT_BYTE: u64 = 12;
-const LARGE_TRANSIENT_BYTES: u64 = LARGE_FILE_BYTES * TRANSIENT_BYTES_PER_HINT_BYTE;
+const MIB: u64 = 1 << 20;
+
+fn default_threads() -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    if cores <= 4 {
+        1
+    } else if cores <= 8 {
+        2
+    } else {
+        (cores / 3).clamp(2, 4)
+    }
+}
+
+fn default_memory_budget_bytes() -> u64 {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    if cores <= 4 {
+        256 * MIB
+    } else {
+        512 * MIB
+    }
+}
+
+fn resolve_threads(requested: Option<usize>) -> usize {
+    requested.unwrap_or_else(default_threads).max(1)
+}
+
+fn resolve_memory_budget_bytes(requested_mb: Option<u64>) -> u64 {
+    requested_mb
+        .map(|mb| mb.max(32).saturating_mul(MIB))
+        .unwrap_or_else(default_memory_budget_bytes)
+}
+
+fn build_thread_pool(threads: usize) -> Result<rayon::ThreadPool> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .context("initializing worker thread pool")
+}
 
 fn transient_estimate(path: &Path) -> u64 {
     if is_image(path) {
         visual::decode_cost(path)
     } else {
-        extract_size_hint(path).saturating_mul(TRANSIENT_BYTES_PER_HINT_BYTE)
+        extract_size_hint(path)
+            .max(1)
+            .saturating_mul(TRANSIENT_BYTES_PER_HINT_BYTE)
     }
 }
-const LARGE_FILE_THREADS: usize = 4;
-const LARGE_FILE_BUDGET: u64 = 1 << 30;
+
+fn mirror_transient_estimate(entry: &MirrorManifestEntry) -> u64 {
+    let bytes = entry
+        .text_path
+        .as_ref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len())
+        .unwrap_or(0);
+    bytes.max(1).saturating_mul(4)
+}
 
 fn prepare(path: &Path, store: &Arc<ShingleStore>) -> Result<PreparedScan, PrepareError> {
     let fs_mtime = fs_mtime(path);
@@ -388,26 +450,26 @@ fn prepare(path: &Path, store: &Arc<ShingleStore>) -> Result<PreparedScan, Prepa
     }
     let canon = extract(path)?;
     let byte_hash = if canon.text.trim().is_empty() {
-        Some(byte_hash_hex(&std::fs::read(path).map_err(|source| {
-            dupey_core::Error::Io {
-                path: path.to_path_buf(),
-                source,
-            }
-        })?))
+        Some(byte_hash_file(path).map_err(|source| dupey_core::Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })?)
     } else {
         None
     };
     let exact_hash = exact_hash_hex(&canon.text);
-    let sig = near_sig(&canon.text);
-    let shingles = Shingles::stored(shingles(&canon.text), store).map_err(PrepareError::Store)?;
+    let (sig, raw_shingles) = near_sig_and_shingles(&canon.text);
     let chars = canon.text.chars().count();
+    let info = DocInfo {
+        path: canon.path,
+        format: canon.format,
+        meta: canon.meta,
+    };
+    drop(canon.text);
+    let shingles = Shingles::stored(raw_shingles, store).map_err(PrepareError::Store)?;
     let has_text = !shingles.is_empty();
     Ok(PreparedScan {
-        info: DocInfo {
-            path: canon.path,
-            format: canon.format,
-            meta: canon.meta,
-        },
+        info,
         fs_mtime,
         content: Content::Text {
             exact_hash,
@@ -432,56 +494,21 @@ fn fs_mtime(path: &Path) -> Option<jiff::Timestamp> {
 fn prepare_all(
     paths: &[PathBuf],
     store: &Arc<ShingleStore>,
+    budget_bytes: u64,
 ) -> Vec<Result<PreparedScan, PrepareError>> {
     use rayon::prelude::*;
-    let (large_tx, large_rx) = std::sync::mpsc::channel::<(usize, u64)>();
-    let large_rx = std::sync::Mutex::new(large_rx);
-    let budget = budget::MemoryBudget::new(LARGE_FILE_BUDGET);
-    std::thread::scope(|s| {
-        let large_threads: Vec<_> = (0..LARGE_FILE_THREADS)
-            .map(|_| {
-                s.spawn(|| {
-                    let mut done = Vec::new();
-                    loop {
-                        let next = large_rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                        let Ok((i, cost)) = next else { break };
-                        let _permit = budget.acquire(cost);
-                        done.push((i, prepare(&paths[i], store)));
-                    }
-                    done
-                })
-            })
-            .collect();
-        let mut results: Vec<Option<Result<PreparedScan, PrepareError>>> = paths
-            .par_iter()
-            .enumerate()
-            .map_with(large_tx, |large_tx, (i, path)| {
-                let cost = transient_estimate(path);
-                if cost >= LARGE_TRANSIENT_BYTES {
-                    large_tx
-                        .send((i, cost))
-                        .expect("large-file threads outlive the small-file pass");
-                    None
-                } else {
-                    Some(prepare(path, store))
-                }
-            })
-            .collect();
-        for thread in large_threads {
-            let done = thread
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            for (i, result) in done {
-                results[i] = Some(result);
-            }
-        }
-        results
-            .into_iter()
-            .map(|r| r.expect("every path is prepared exactly once"))
-            .collect()
-    })
+    let budget = budget::MemoryBudget::new(budget_bytes);
+    paths
+        .par_iter()
+        .map(|path| {
+            let cost = transient_estimate(path);
+            let _permit = budget.acquire(cost);
+            prepare(path, store)
+        })
+        .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan(
     dir: &Path,
     json: bool,
@@ -490,6 +517,8 @@ fn scan(
     images_only: bool,
     extra_exclude: &[String],
     include_fuzzy: bool,
+    threads: Option<usize>,
+    memory_budget_mb: Option<u64>,
 ) -> Result<()> {
     anyhow::ensure!(dir.exists(), "scan path does not exist: {}", dir.display());
 
@@ -549,23 +578,27 @@ fn scan(
     walk_errors.sort_by(|a, b| a.path.cmp(&b.path));
     errors.extend(walk_errors);
 
+    let pool = build_thread_pool(resolve_threads(threads))?;
+    let budget_bytes = resolve_memory_budget_bytes(memory_budget_mb);
     let store = Arc::new(ShingleStore::temp().context("creating the temporary shingle store")?);
-    let results = prepare_all(&paths, &store);
-    let mut prepared_rows = Vec::with_capacity(paths.len());
-    for (path, result) in paths.into_iter().zip(results) {
-        prepared_rows.push((path, result));
-    }
-    emit_scan(
-        dir.display().to_string(),
-        prepared_rows,
-        errors,
-        skipped,
-        t0,
-        json,
-        config,
-        image_threshold,
-        include_fuzzy,
-    )
+    pool.install(|| {
+        let results = prepare_all(&paths, &store, budget_bytes);
+        let mut prepared_rows = Vec::with_capacity(paths.len());
+        for (path, result) in paths.into_iter().zip(results) {
+            prepared_rows.push((path, result));
+        }
+        emit_scan(
+            dir.display().to_string(),
+            prepared_rows,
+            errors,
+            skipped,
+            t0,
+            json,
+            config,
+            image_threshold,
+            include_fuzzy,
+        )
+    })
 }
 
 #[derive(Deserialize)]
@@ -648,20 +681,19 @@ fn prepare_mirror(
         if let Some(hash) = &entry.byte_hash {
             Some(hash.clone())
         } else {
-            Some(byte_hash_hex(&std::fs::read(&entry.source_path).map_err(
-                |source| dupey_core::Error::Io {
-                    path: entry.source_path.clone(),
-                    source,
-                },
-            )?))
+            Some(byte_hash_file(&entry.source_path).map_err(|source| dupey_core::Error::Io {
+                path: entry.source_path.clone(),
+                source,
+            })?)
         }
     } else {
         None
     };
     let exact_hash = exact_hash_hex(&text);
-    let sig = near_sig(&text);
-    let shingles = Shingles::stored(shingles(&text), store).map_err(PrepareError::Store)?;
+    let (sig, raw_shingles) = near_sig_and_shingles(&text);
     let chars = text.chars().count();
+    drop(text);
+    let shingles = Shingles::stored(raw_shingles, store).map_err(PrepareError::Store)?;
     let has_text = !shingles.is_empty();
     Ok(PreparedScan {
         info: DocInfo {
@@ -686,6 +718,8 @@ fn scan_mirrors(
     json: bool,
     config: ClusterConfig,
     include_fuzzy: bool,
+    threads: Option<usize>,
+    memory_budget_mb: Option<u64>,
 ) -> Result<()> {
     use rayon::prelude::*;
     let t0 = std::time::Instant::now();
@@ -693,31 +727,40 @@ fn scan_mirrors(
         .with_context(|| format!("reading mirror manifest {}", manifest_path.display()))?;
     let mut manifest: MirrorManifest = serde_json::from_str(&raw)
         .with_context(|| format!("parsing mirror manifest {}", manifest_path.display()))?;
+    drop(raw);
     manifest
         .entries
         .sort_by(|a, b| a.source_path.cmp(&b.source_path));
+    let pool = build_thread_pool(resolve_threads(threads))?;
+    let budget = budget::MemoryBudget::new(resolve_memory_budget_bytes(memory_budget_mb));
     let store = Arc::new(ShingleStore::temp().context("creating the temporary shingle store")?);
-    let prepared: Vec<(PathBuf, Result<PreparedScan, PrepareError>)> = manifest
-        .entries
-        .par_iter()
-        .map(|entry| (entry.source_path.clone(), prepare_mirror(entry, &store)))
-        .collect();
     let dir = if manifest.dir.is_empty() {
         manifest_path.display().to_string()
     } else {
         manifest.dir
     };
-    emit_scan(
-        dir,
-        prepared,
-        Vec::new(),
-        Vec::new(),
-        t0,
-        json,
-        config,
-        DEFAULT_IMAGE_THRESHOLD,
-        include_fuzzy,
-    )
+    pool.install(|| {
+        let prepared: Vec<(PathBuf, Result<PreparedScan, PrepareError>)> = manifest
+            .entries
+            .par_iter()
+            .map(|entry| {
+                let cost = mirror_transient_estimate(entry);
+                let _permit = budget.acquire(cost);
+                (entry.source_path.clone(), prepare_mirror(entry, &store))
+            })
+            .collect();
+        emit_scan(
+            dir,
+            prepared,
+            Vec::new(),
+            Vec::new(),
+            t0,
+            json,
+            config,
+            DEFAULT_IMAGE_THRESHOLD,
+            include_fuzzy,
+        )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

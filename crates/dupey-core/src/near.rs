@@ -1,7 +1,6 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use gaoya::minhash::{compute_minhash_similarity, MinHasher, MinHasher64V1};
-use gaoya::text::whitespace_split;
 
 pub const NUM_PERM: usize = 128;
 
@@ -24,9 +23,20 @@ impl NearSignature {
 }
 
 pub fn near_sig(text: &str) -> NearSignature {
-    let hasher = MinHasher64V1::new(NUM_PERM);
     let normalized = normalize_for_ngrams(text);
-    let values = hasher.create_signature(char_ngrams(&normalized, CHAR_NGRAM));
+    near_sig_from_normalized(&normalized)
+}
+
+pub fn near_sig_and_shingles(text: &str) -> (NearSignature, Vec<u64>) {
+    let normalized = normalize_for_ngrams(text);
+    let sig = near_sig_from_normalized(&normalized);
+    let set = shingles_from_normalized(&normalized);
+    (sig, set)
+}
+
+fn near_sig_from_normalized(normalized: &str) -> NearSignature {
+    let hasher = MinHasher64V1::new(NUM_PERM);
+    let values = hasher.create_signature(char_ngrams(normalized, CHAR_NGRAM));
     NearSignature { values }
 }
 
@@ -35,9 +45,13 @@ pub fn score(a: &NearSignature, b: &NearSignature) -> f64 {
 }
 
 pub fn shingles(text: &str) -> Vec<u64> {
-    const COMPACT_AT: usize = 1 << 22;
     let normalized = normalize_for_ngrams(text);
-    let mut grams = char_ngrams(&normalized, CHAR_NGRAM);
+    shingles_from_normalized(&normalized)
+}
+
+fn shingles_from_normalized(normalized: &str) -> Vec<u64> {
+    const COMPACT_AT: usize = 1 << 20;
+    let mut grams = char_ngrams(normalized, CHAR_NGRAM);
     let mut v: Vec<u64> = Vec::with_capacity(grams.len().min(COMPACT_AT));
     let mut compact_at = COMPACT_AT;
     while let Some(g) = grams.next() {
@@ -183,13 +197,26 @@ pub fn containment_at_least(a: &[u64], b: &[u64], threshold: f64) -> f64 {
 }
 
 fn normalize_for_ngrams(text: &str) -> String {
-    let lower = text.to_lowercase();
-    let mut out = String::with_capacity(lower.len());
-    for token in whitespace_split(&lower) {
-        if !out.is_empty() {
-            out.push(' ');
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
         }
-        out.push_str(token);
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        if ch.is_ascii() {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            for lower in ch.to_lowercase() {
+                out.push(lower);
+            }
+        }
     }
     out
 }
