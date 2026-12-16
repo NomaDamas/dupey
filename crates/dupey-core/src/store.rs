@@ -6,6 +6,8 @@ use std::sync::Arc;
 
 pub(crate) const RESIDENT_BELOW: u64 = 1 << 61;
 pub(crate) const MIN_PREFIX: usize = crate::family::SKETCH_K;
+pub(crate) const MAX_RESIDENT_PREFIX: usize = 1024;
+const IO_CHUNK_VALUES: usize = 8 * 1024;
 
 #[derive(Debug)]
 pub struct ShingleStore {
@@ -26,23 +28,37 @@ impl ShingleStore {
     }
 
     fn append(&self, values: &[u64]) -> io::Result<u64> {
-        let mut bytes = Vec::with_capacity(values.len() * 8);
-        for value in values {
-            bytes.extend_from_slice(&value.to_le_bytes());
+        let total_bytes = (values.len() as u64) * 8;
+        let base_offset = self.end.fetch_add(total_bytes, Ordering::Relaxed);
+        let mut buf = Vec::with_capacity(values.len().min(IO_CHUNK_VALUES) * 8);
+        let mut offset = base_offset;
+        for chunk in values.chunks(IO_CHUNK_VALUES) {
+            buf.clear();
+            for value in chunk {
+                buf.extend_from_slice(&value.to_le_bytes());
+            }
+            write_all_at(&self.file, &buf, offset)?;
+            offset += buf.len() as u64;
         }
-        let offset = self.end.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        write_all_at(&self.file, &bytes, offset)?;
-        Ok(offset)
+        Ok(base_offset)
     }
 
     fn read_into(&self, offset: u64, count: usize, out: &mut Vec<u64>) -> io::Result<()> {
-        let mut bytes = vec![0u8; count * 8];
-        read_exact_at(&self.file, &mut bytes, offset)?;
-        out.extend(
-            bytes
-                .chunks_exact(8)
-                .map(|b| u64::from_le_bytes(b.try_into().expect("8-byte chunk"))),
-        );
+        let mut buf = vec![0u8; count.min(IO_CHUNK_VALUES) * 8];
+        let mut remaining = count;
+        let mut cursor = offset;
+        while remaining > 0 {
+            let take = remaining.min(IO_CHUNK_VALUES);
+            let slice = &mut buf[..take * 8];
+            read_exact_at(&self.file, slice, cursor)?;
+            out.extend(
+                slice
+                    .chunks_exact(8)
+                    .map(|b| u64::from_le_bytes(b.try_into().expect("8-byte chunk"))),
+            );
+            cursor += (take * 8) as u64;
+            remaining -= take;
+        }
         Ok(())
     }
 }
@@ -132,7 +148,7 @@ impl From<Vec<u64>> for Shingles {
 fn prefix_len(values: &[u64]) -> usize {
     values
         .partition_point(|&h| h < RESIDENT_BELOW)
-        .max(MIN_PREFIX)
+        .clamp(MIN_PREFIX, MAX_RESIDENT_PREFIX)
         .min(values.len())
 }
 
@@ -215,9 +231,23 @@ mod tests {
             assert_eq!(prefix, &values[..prefix.len()]);
             assert!(prefix.len() >= MIN_PREFIX);
             let resident = values.iter().filter(|&&h| h < RESIDENT_BELOW).count();
-            assert_eq!(prefix.len(), resident.max(MIN_PREFIX));
+            assert_eq!(
+                prefix.len(),
+                resident
+                    .clamp(MIN_PREFIX, MAX_RESIDENT_PREFIX)
+                    .min(values.len())
+            );
             assert!(prefix.len() < values.len() / 4, "{}", prefix.len());
         }
+    }
+
+    #[test]
+    fn large_sets_cap_resident_prefix_and_reload_completely() {
+        let store = Arc::new(ShingleStore::temp().unwrap());
+        let values = sorted_values(20_000, 7);
+        let stored = Shingles::stored(values.clone(), &store).unwrap();
+        assert_eq!(stored.prefix().len(), MAX_RESIDENT_PREFIX);
+        assert_eq!(&*stored.load().unwrap(), values.as_slice());
     }
 
     #[test]

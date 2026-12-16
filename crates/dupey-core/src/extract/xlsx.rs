@@ -1,3 +1,4 @@
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use quick_xml::events::Event;
@@ -6,6 +7,8 @@ use quick_xml::Reader;
 use super::{normalize_newlines, push_xml_ref, read_zip_entry, CanonicalText, DocMeta, Format};
 use crate::error::{Error, Result};
 
+const XML_READER_BUF_BYTES: usize = 64 * 1024;
+
 pub(crate) fn extract_xlsx(path: &Path) -> Result<CanonicalText> {
     let file = std::fs::File::open(path).map_err(|source| Error::Io {
         path: path.to_path_buf(),
@@ -13,33 +16,47 @@ pub(crate) fn extract_xlsx(path: &Path) -> Result<CanonicalText> {
     })?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| extract_err(path, e))?;
 
-    let shared = read_zip_entry(path, &mut zip, "xl/sharedStrings.xml")
-        .map(|s| shared_strings(&s))
-        .unwrap_or_default();
-    let date_styles: std::collections::HashSet<usize> =
-        read_zip_entry(path, &mut zip, "xl/styles.xml")
-            .map(|s| date_style_indices(&s))
-            .unwrap_or_default();
+    let shared = match zip.by_name("xl/sharedStrings.xml") {
+        Ok(entry) => shared_strings_reader(BufReader::with_capacity(XML_READER_BUF_BYTES, entry)),
+        Err(_) => Vec::new(),
+    };
+    let date_styles: std::collections::HashSet<usize> = match zip.by_name("xl/styles.xml") {
+        Ok(entry) => {
+            date_style_indices_reader(BufReader::with_capacity(XML_READER_BUF_BYTES, entry))
+        }
+        Err(_) => std::collections::HashSet::new(),
+    };
 
     let mut sheets: Vec<String> = (0..zip.len())
-        .filter_map(|i| zip.by_index(i).ok().map(|e| e.name().to_string()))
+        .filter_map(|i| zip.by_index_raw(i).ok().map(|e| e.name().to_string()))
         .filter(|name| name.starts_with("xl/worksheets/sheet") && name.ends_with(".xml"))
         .collect();
     sheets.sort();
 
     let mut text = String::new();
     for name in &sheets {
-        let xml = read_zip_entry(path, &mut zip, name)?;
-        text.push_str(&sheet_text(&xml, &shared, &date_styles));
+        let entry = zip.by_name(name).map_err(|e| extract_err(path, e))?;
+        append_sheet_text(
+            BufReader::with_capacity(XML_READER_BUF_BYTES, entry),
+            &shared,
+            &date_styles,
+            &mut text,
+        );
     }
     let meta = read_zip_entry(path, &mut zip, "docProps/core.xml")
         .map(|c| core_meta(&c))
         .unwrap_or_default();
 
+    let text = if text.contains('\r') {
+        normalize_newlines(&text)
+    } else {
+        text
+    };
+
     Ok(CanonicalText {
         path: path.to_path_buf(),
         format: Format::Xlsx,
-        text: normalize_newlines(&text),
+        text,
         meta,
     })
 }
@@ -51,13 +68,15 @@ fn extract_err(path: &Path, e: impl std::fmt::Display) -> Error {
     }
 }
 
-fn shared_strings(xml: &str) -> Vec<String> {
-    let mut reader = Reader::from_str(xml);
+fn shared_strings_reader<R: BufRead>(input: R) -> Vec<String> {
+    let mut reader = Reader::from_reader(input);
+    let mut buf = Vec::new();
     let mut out = Vec::new();
     let mut cur: Option<String> = None;
     let mut in_t = false;
     loop {
-        match reader.read_event() {
+        buf.clear();
+        match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => match e.local_name().as_ref() {
                 b"si" => cur = Some(String::new()),
                 b"t" => in_t = true,
@@ -95,16 +114,18 @@ fn shared_strings(xml: &str) -> Vec<String> {
     out
 }
 
-fn date_style_indices(xml: &str) -> std::collections::HashSet<usize> {
+fn date_style_indices_reader<R: BufRead>(input: R) -> std::collections::HashSet<usize> {
     const DATE_FMTS: &[u32] = &[
         14, 15, 16, 17, 18, 19, 20, 21, 22, 27, 30, 36, 45, 46, 47, 50, 57,
     ];
-    let mut reader = Reader::from_str(xml);
+    let mut reader = Reader::from_reader(input);
+    let mut buf = Vec::new();
     let mut out = std::collections::HashSet::new();
     let mut in_cellxfs = false;
     let mut idx = 0usize;
     loop {
-        match reader.read_event() {
+        buf.clear();
+        match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => match e.local_name().as_ref() {
                 b"cellXfs" => in_cellxfs = true,
                 b"xf" if in_cellxfs => {
@@ -167,13 +188,14 @@ fn serial_to_date(serial: f64) -> Option<String> {
     }
 }
 
-fn sheet_text(
-    xml: &str,
+fn append_sheet_text<R: BufRead>(
+    input: R,
     shared: &[String],
     date_styles: &std::collections::HashSet<usize>,
-) -> String {
-    let mut reader = Reader::from_str(xml);
-    let mut out = String::new();
+    out: &mut String,
+) {
+    let mut reader = Reader::from_reader(input);
+    let mut buf = Vec::new();
     let mut cell_is_shared = false;
     let mut cell_is_date = false;
     let mut in_v = false;
@@ -183,7 +205,8 @@ fn sheet_text(
     let mut in_row = false;
     let mut cells_in_row = 0usize;
     loop {
-        match reader.read_event() {
+        buf.clear();
+        match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => match e.local_name().as_ref() {
                 b"row" => {
                     in_row = true;
@@ -269,7 +292,7 @@ fn sheet_text(
                 }
             }
             Ok(Event::GeneralRef(e)) if in_is_t => {
-                push_xml_ref(&mut out, &e);
+                push_xml_ref(out, &e);
             }
             Ok(Event::CData(e)) if in_is_t => {
                 if let Ok(s) = e.decode() {
@@ -281,7 +304,6 @@ fn sheet_text(
             _ => {}
         }
     }
-    out
 }
 
 fn core_meta(xml: &str) -> DocMeta {
