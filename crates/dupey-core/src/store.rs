@@ -233,7 +233,9 @@ mod tests {
             let resident = values.iter().filter(|&&h| h < RESIDENT_BELOW).count();
             assert_eq!(
                 prefix.len(),
-                resident.clamp(MIN_PREFIX, MAX_RESIDENT_PREFIX).min(values.len())
+                resident
+                    .clamp(MIN_PREFIX, MAX_RESIDENT_PREFIX)
+                    .min(values.len())
             );
             assert!(prefix.len() < values.len() / 4, "{}", prefix.len());
         }

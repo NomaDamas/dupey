@@ -13,8 +13,8 @@ use dupey_core::visual::{
 use dupey_core::{
     byte_hash_file, cluster_with_config, containment, exact_hash_hex, extract, extract_size_hint,
     near_sig, near_sig_and_shingles, rank, CanonicalText, ClusterConfig, DocMeta, Format,
-    MemberSignals, NearSignature, ScannedDoc, ShingleStore, Shingles,
-    DEFAULT_CONTAINS_MIN_JACCARD, DEFAULT_CONTAINS_THRESHOLD, DEFAULT_NEAR_THRESHOLD,
+    MemberSignals, NearSignature, ScannedDoc, ShingleStore, Shingles, DEFAULT_CONTAINS_MIN_JACCARD,
+    DEFAULT_CONTAINS_THRESHOLD, DEFAULT_NEAR_THRESHOLD,
 };
 use serde::{Deserialize, Serialize};
 
@@ -450,10 +450,12 @@ fn prepare(path: &Path, store: &Arc<ShingleStore>) -> Result<PreparedScan, Prepa
     }
     let canon = extract(path)?;
     let byte_hash = if canon.text.trim().is_empty() {
-        Some(byte_hash_file(path).map_err(|source| dupey_core::Error::Io {
-            path: path.to_path_buf(),
-            source,
-        })?)
+        Some(
+            byte_hash_file(path).map_err(|source| dupey_core::Error::Io {
+                path: path.to_path_buf(),
+                source,
+            })?,
+        )
     } else {
         None
     };
@@ -681,10 +683,12 @@ fn prepare_mirror(
         if let Some(hash) = &entry.byte_hash {
             Some(hash.clone())
         } else {
-            Some(byte_hash_file(&entry.source_path).map_err(|source| dupey_core::Error::Io {
-                path: entry.source_path.clone(),
-                source,
-            })?)
+            Some(
+                byte_hash_file(&entry.source_path).map_err(|source| dupey_core::Error::Io {
+                    path: entry.source_path.clone(),
+                    source,
+                })?,
+            )
         }
     } else {
         None

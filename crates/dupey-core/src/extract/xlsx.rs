@@ -21,7 +21,9 @@ pub(crate) fn extract_xlsx(path: &Path) -> Result<CanonicalText> {
         Err(_) => Vec::new(),
     };
     let date_styles: std::collections::HashSet<usize> = match zip.by_name("xl/styles.xml") {
-        Ok(entry) => date_style_indices_reader(BufReader::with_capacity(XML_READER_BUF_BYTES, entry)),
+        Ok(entry) => {
+            date_style_indices_reader(BufReader::with_capacity(XML_READER_BUF_BYTES, entry))
+        }
         Err(_) => std::collections::HashSet::new(),
     };
 
