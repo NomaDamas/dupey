@@ -302,6 +302,14 @@ versions of each other. `contains` therefore has its own, stricter threshold
 (`--contains-min-jaccard`, default 0.40) that stops a short fragment quoted
 by many long files from chaining them into one family.
 
+## Desktop UI & guides
+
+`dupey` powers live document version stacking (Latest / Similar / Exact rows and Version History diffs) inside [Dazzi](https://dazziapp.com/), an AI-native Finder for Mac and File Explorer for Windows built on [AutoRAG](https://github.com/Marker-Inc-Korea/AutoRAG).
+
+- [Best duplicate file finder for Mac: exact bytes vs near-duplicate versions](https://dazziapp.com/guides/duplicate-file-finder-mac/)
+- [Ending `final_v2` chaos with version stacking and `dupey`](https://dazziapp.com/blog/ending-final-v2-chaos-version-stacking-dupey/)
+- [Which file is the latest version? Sorting `final`, `v2`, and `(1)` copies](https://dazziapp.com/guides/which-file-is-latest-version/)
+
 ## Library
 
 The reusable engine is published as
