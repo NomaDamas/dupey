@@ -371,40 +371,15 @@ impl From<dupey_core::Error> for PrepareError {
 }
 
 const TRANSIENT_BYTES_PER_HINT_BYTE: u64 = 12;
-const MIB: u64 = 1 << 20;
-
-fn default_threads() -> usize {
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    if cores <= 4 {
-        1
-    } else if cores <= 8 {
-        2
-    } else {
-        (cores / 3).clamp(2, 4)
-    }
-}
-
-fn default_memory_budget_bytes() -> u64 {
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    if cores <= 4 {
-        256 * MIB
-    } else {
-        512 * MIB
-    }
-}
 
 fn resolve_threads(requested: Option<usize>) -> usize {
-    requested.unwrap_or_else(default_threads).max(1)
+    requested.unwrap_or_else(budget::default_threads).max(1)
 }
 
 fn resolve_memory_budget_bytes(requested_mb: Option<u64>) -> u64 {
     requested_mb
-        .map(|mb| mb.max(32).saturating_mul(MIB))
-        .unwrap_or_else(default_memory_budget_bytes)
+        .map(|mb| mb.max(32).saturating_mul(budget::MIB))
+        .unwrap_or_else(budget::default_memory_budget_bytes)
 }
 
 fn build_thread_pool(threads: usize) -> Result<rayon::ThreadPool> {
